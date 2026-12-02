@@ -1,4 +1,5 @@
 use plugin_toolkit::api_client::ApiClientBuilder;
+use plugin_toolkit::logging::Redacted;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::reqwest::Client as HttpClient;
 use plugin_toolkit::serde::de::DeserializeOwned;
@@ -11,7 +12,7 @@ pub const ERROR_EXCERPT: usize = 256;
 
 pub struct Ollama {
     origin: String,
-    api_key: Option<String>,
+    api_key: Option<Redacted<String>>,
     http: HttpClient,
 }
 
@@ -92,11 +93,13 @@ impl Ollama {
     }
 
     pub fn with_timeout(origin: &str, api_key: Option<&str>, timeout: Duration) -> Result<Self> {
-        let api_key = api_key.filter(|k| !k.is_empty()).map(str::to_string);
+        let api_key = api_key
+            .filter(|k| !k.is_empty())
+            .map(|k| Redacted::new(k.to_string()));
         let mut builder = ApiClientBuilder::new().timeout(timeout);
         if let Some(key) = &api_key {
             builder = builder
-                .bearer(key)
+                .bearer(key.expose())
                 .map_err(|_| anyhow!("api_key is not a valid header value"))?;
         }
         Ok(Self {
@@ -161,8 +164,10 @@ impl Ollama {
     }
 
     fn excerpt(&self, text: &str) -> String {
-        let text = match self.api_key.as_deref() {
-            Some(key) => text.trim().replace(key, plugin_toolkit::scrub::REDACTED),
+        let text = match &self.api_key {
+            Some(key) => text
+                .trim()
+                .replace(key.expose().as_str(), plugin_toolkit::scrub::REDACTED),
             None => text.trim().to_string(),
         };
         let text = plugin_toolkit::logging::scrub(&text);
