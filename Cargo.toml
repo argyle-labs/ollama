@@ -16,15 +16,13 @@ crate-type = ["rlib"]
 name = "ollama"
 path = "src/main.rs"
 
-# ollama is a BACKEND-ONLY orca plugin: zero #[orca_tool]s. It registers a
-# ServiceBackend over the orca socket and reaches the whole orca system
-# through plugin-toolkit alone.
+# Registers a ServiceBackend plus the `ollama.*` instance tools over the orca
+# socket and reaches the whole orca system through plugin-toolkit alone.
 [dependencies]
-plugin-toolkit = { version = ">=0.2.1-rc.47", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db"] }
+plugin-toolkit = { version = ">=0.2.5-rc.2", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "delegated-http"] }
 
 [dev-dependencies]
-tokio    = { version = "1", features = ["macros", "rt-multi-thread"] }
-tempfile = "3"
+tokio    = { version = "1", features = ["rt"] }
 
 [lints.clippy]
 let_underscore_must_use = "deny"

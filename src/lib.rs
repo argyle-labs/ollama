@@ -1,10 +1,15 @@
 //! ollama service backend — Local LLM runner.
 //!
 //! Implements `ServiceBackend` so the generic `service.*` tools
-//! (deploy/backup/restore/configure/status/connect/sync) drive ollama. No
-//! `#[orca_tool]`s — the only orca dep is `plugin-toolkit`. Modeled on the
-//! nfs StorageBackend. See orca/docs/PLUGIN-PROGRAM.md.
+//! (deploy/backup/restore/configure/status/connect/sync) drive ollama, and
+//! registers many named Ollama instances, each reached by its https origin.
+//! The only orca dep is `plugin-toolkit`. See orca/docs/PLUGIN-PROGRAM.md.
 #![allow(clippy::disallowed_types)]
+
+pub mod api;
+pub mod tools;
+
+use plugin_toolkit::clap;
 
 use plugin_toolkit::service::{
     BoxFuture, Routes, Runtime, ServiceBackend, ServiceCapability, ServiceError, ServiceStatus,
@@ -88,6 +93,15 @@ impl ServiceBackend for OllamaBackend {
         // TODO: real health/diagnostics.
         Box::pin(async move { Err(ServiceError::unimplemented("ollama.status")) })
     }
+}
+
+#[plugin_toolkit::endpoint_resource(plugin = "ollama", skip = "create,update")]
+pub struct OllamaEndpoint {
+    pub name: String,
+    pub base_url: String,
+    #[secret]
+    pub api_key: Option<String>,
+    pub enabled: bool,
 }
 
 #[cfg(test)]

@@ -1,0 +1,454 @@
+use plugin_toolkit::prelude::*;
+use plugin_toolkit::secrets::{self, MissingSecret};
+
+use crate::api::{openai_base_url, validate_base_url, LoadedModel, Model, Ollama};
+use crate::{endpoint_db, EndpointEntry, EndpointRow};
+
+pub const PROVIDER: &str = "ollama";
+
+/// A registered instance resolved to what a client needs.
+#[derive(Debug, Clone)]
+pub struct Instance {
+    pub name: String,
+    pub origin: String,
+    pub api_key: Option<String>,
+}
+
+impl Instance {
+    fn client(&self) -> Result<Ollama> {
+        Ollama::new(&self.origin, self.api_key.as_deref())
+    }
+}
+
+fn api_key(name: &str) -> Result<Option<String>> {
+    match secrets::resolve_scoped(PROVIDER, name, "api_key") {
+        Ok(key) => Ok(Some(key.expose_secret().clone())),
+        Err(e) if e.downcast_ref::<MissingSecret>().is_some() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn instance(row: EndpointRow) -> Result<Instance> {
+    Ok(Instance {
+        api_key: api_key(&row.name)?,
+        name: row.name,
+        origin: row.base_url,
+    })
+}
+
+fn enabled_instances() -> Result<Vec<Instance>> {
+    let mut rows: Vec<EndpointRow> = endpoint_db::list()?
+        .into_iter()
+        .filter(|r| r.enabled)
+        .collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    rows.into_iter().map(instance).collect()
+}
+
+fn entry(row: &EndpointRow) -> Result<EndpointEntry> {
+    Ok(EndpointEntry {
+        name: row.name.clone(),
+        base_url: row.base_url.clone(),
+        has_api_key: secrets::exists(
+            secrets::scoped_name(PROVIDER, &row.name, "api_key")?.as_str(),
+        )?,
+        routes: row.routes.clone(),
+        enabled: row.enabled,
+    })
+}
+
+fn checked(base_url: &str) -> Result<String> {
+    validate_base_url(base_url).map_err(|reason| anyhow!("invalid base_url: {reason}"))
+}
+
+#[orca_struct(args)]
+pub struct CreateArgs {
+    /// Instance name.
+    #[arg(long)]
+    pub name: String,
+    /// Instance origin, `https://<fqdn>[:port]`. The OpenAI-compatible API is `<origin>/v1`.
+    #[arg(long)]
+    pub base_url: String,
+    /// Bearer token the instance's proxy requires, if any.
+    #[arg(long)]
+    pub api_key: Option<String>,
+}
+
+#[orca_struct]
+pub struct EndpointOutput {
+    pub endpoint: EndpointEntry,
+}
+
+/// Register an Ollama instance.
+#[orca_tool(domain = "ollama", verb = "create")]
+async fn ollama_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<EndpointOutput> {
+    plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
+    let row = EndpointRow {
+        name: args.name,
+        base_url: checked(&args.base_url)?,
+        api_key: args.api_key.filter(|k| !k.is_empty()),
+        routes: Default::default(),
+        enabled: true,
+    };
+    endpoint_db::insert(&row)
+        .map_err(|e| plugin_toolkit::runtime::map_insert_conflict(e, PROVIDER, &row.name))?;
+    if let Err(e) = endpoint_db::store_secrets(&row) {
+        endpoint_db::remove(&row.name)?;
+        return Err(e);
+    }
+    Ok(EndpointOutput {
+        endpoint: entry(&row)?,
+    })
+}
+
+#[orca_struct(args)]
+pub struct UpdateArgs {
+    /// Instance name.
+    #[arg(long)]
+    pub name: String,
+    /// New origin, `https://<fqdn>[:port]`.
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// New bearer token.
+    #[arg(long)]
+    pub api_key: Option<String>,
+    #[arg(long)]
+    pub enabled: Option<bool>,
+}
+
+#[orca_struct]
+pub struct UpdateOutput {
+    pub endpoint: EndpointEntry,
+    pub applied: Vec<String>,
+}
+
+/// Change a registered Ollama instance.
+#[orca_tool(domain = "ollama", verb = "update")]
+async fn ollama_update(args: UpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput> {
+    let mut row = endpoint_db::get(&args.name)?
+        .ok_or_else(|| plugin_toolkit::runtime::missing_row_error(PROVIDER, &args.name))?;
+    let mut applied = Vec::new();
+    if let Some(url) = &args.base_url {
+        row.base_url = checked(url)?;
+        applied.push("base_url".to_string());
+    }
+    if let Some(key) = args.api_key.filter(|k| !k.is_empty()) {
+        row.api_key = Some(key);
+        applied.push("api_key".to_string());
+    }
+    if let Some(v) = args.enabled {
+        row.enabled = v;
+        applied.push("enabled".to_string());
+    }
+    if applied.is_empty() {
+        bail!("no fields to update; pass at least one flag");
+    }
+    if !endpoint_db::update(&row)? {
+        bail!("update reported no row change for `{}`", row.name);
+    }
+    endpoint_db::store_secrets(&row)?;
+    Ok(UpdateOutput {
+        endpoint: entry(&row)?,
+        applied,
+    })
+}
+
+#[orca_struct]
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstanceModels {
+    pub instance: String,
+    pub base_url: String,
+    pub models: Vec<Model>,
+    pub error: Option<String>,
+}
+
+/// Query every instance; one instance failing is reported in its row.
+pub async fn models_by_instance(instances: &[Instance]) -> Vec<InstanceModels> {
+    let mut out = Vec::with_capacity(instances.len());
+    for inst in instances {
+        let (models, error) = match async { inst.client()?.models().await }.await {
+            Ok(m) => (m, None),
+            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+        };
+        out.push(InstanceModels {
+            instance: inst.name.clone(),
+            base_url: openai_base_url(&inst.origin),
+            models,
+            error,
+        });
+    }
+    out
+}
+
+#[orca_struct]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderModels {
+    pub provider: String,
+    pub base_url: String,
+    pub models: Vec<String>,
+}
+
+/// Per-instance OpenAI-compatible provider list for the core LLM-provider
+/// seam to consume. Instances that fail to answer are omitted.
+pub async fn provider_models(instances: &[Instance]) -> Vec<ProviderModels> {
+    models_by_instance(instances)
+        .await
+        .into_iter()
+        .filter(|i| i.error.is_none())
+        .map(|i| ProviderModels {
+            provider: format!("{PROVIDER}-{}", i.instance),
+            base_url: i.base_url,
+            models: i.models.into_iter().map(|m| m.id).collect(),
+        })
+        .collect()
+}
+
+/// [`provider_models`] over every enabled registered instance.
+pub async fn published_providers() -> Result<Vec<ProviderModels>> {
+    Ok(provider_models(&enabled_instances()?).await)
+}
+
+#[orca_struct(args)]
+pub struct ModelsArgs {
+    /// Instance name. Omit to query every enabled instance.
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+#[orca_struct]
+pub struct ModelsOutput {
+    pub instances: Vec<InstanceModels>,
+}
+
+/// Models pulled on one instance, or on every enabled instance.
+#[orca_tool(domain = "ollama", verb = "models.list", role = "read")]
+async fn ollama_models_list(args: ModelsArgs, _ctx: &ToolCtx) -> Result<ModelsOutput> {
+    let instances = match &args.name {
+        Some(name) => {
+            let inst = instance(endpoint_db::require(name)?)?;
+            let models = inst.client()?.models().await?;
+            return Ok(ModelsOutput {
+                instances: vec![InstanceModels {
+                    instance: inst.name,
+                    base_url: openai_base_url(&inst.origin),
+                    models,
+                    error: None,
+                }],
+            });
+        }
+        None => enabled_instances()?,
+    };
+    Ok(ModelsOutput {
+        instances: models_by_instance(&instances).await,
+    })
+}
+
+#[orca_struct]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status {
+    pub instance: String,
+    pub base_url: String,
+    pub version: String,
+    pub loaded: Vec<LoadedModel>,
+}
+
+pub async fn status(inst: &Instance) -> Result<Status> {
+    let client = inst.client()?;
+    Ok(Status {
+        instance: inst.name.clone(),
+        base_url: openai_base_url(&inst.origin),
+        version: client.version().await?,
+        loaded: client.loaded().await?,
+    })
+}
+
+#[orca_struct(args)]
+pub struct StatusArgs {
+    /// Instance name.
+    #[arg(long)]
+    pub name: String,
+}
+
+/// Ollama version and currently loaded models on one instance.
+#[orca_tool(domain = "ollama", verb = "status", role = "read")]
+async fn ollama_status(args: StatusArgs, _ctx: &ToolCtx) -> Result<Status> {
+    status(&instance(endpoint_db::require(&args.name)?)?).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugin_toolkit::serde_json::{self, json, Value};
+    use std::sync::{Arc, Mutex};
+
+    type Reply = Option<(u16, String)>;
+
+    fn serve<F: FnOnce()>(
+        route: impl Fn(&str) -> Reply + 'static,
+        body: F,
+    ) -> Vec<(String, String)> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        plugin_toolkit::capsink::with_cap_sink(
+            Box::new(move |cap: &str, req: &str| {
+                assert_eq!(cap, "http.request");
+                let req: Value = serde_json::from_str(req).unwrap();
+                let url = req["url"].as_str().unwrap().to_string();
+                log.lock()
+                    .unwrap()
+                    .push((url.clone(), req["headers"].to_string()));
+                let (status, body) = route(&url).unwrap_or((404, "Not Found".into()));
+                Ok(json!({"status": status, "headers": [], "body": body.into_bytes()}).to_string())
+            }),
+            body,
+        );
+        let out = seen.lock().unwrap().clone();
+        out
+    }
+
+    fn block<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn inst(name: &str, origin: &str, key: Option<&str>) -> Instance {
+        Instance {
+            name: name.into(),
+            origin: origin.into(),
+            api_key: key.map(str::to_string),
+        }
+    }
+
+    fn tags() -> String {
+        json!({"models": [{
+            "name": "qwen2.5-coder:7b",
+            "size": 4683087332u64,
+            "modified_at": "2026-11-01T10:00:00Z",
+            "details": {"family": "qwen2", "parameter_size": "7.6B", "quantization_level": "Q4_K_M"}
+        }, {
+            "name": "llama3.1:8b",
+            "size": 4920753328u64,
+            "modified_at": "2026-10-01T10:00:00Z",
+            "details": {}
+        }]})
+        .to_string()
+    }
+
+    #[test]
+    fn models_parse_tags_details() {
+        let mut got = None;
+        let calls = serve(
+            |url| (url == "https://a.example.com/api/tags").then(|| (200, tags())),
+            || {
+                got = Some(block(
+                    inst("a", "https://a.example.com", Some("k-123"))
+                        .client()
+                        .unwrap()
+                        .models(),
+                ))
+            },
+        );
+        let models = got.unwrap().unwrap();
+        assert_eq!(
+            models[0],
+            Model {
+                id: "qwen2.5-coder:7b".into(),
+                size: 4683087332,
+                modified: "2026-11-01T10:00:00Z".into(),
+                family: Some("qwen2".into()),
+                parameter_size: Some("7.6B".into()),
+                quantization: Some("Q4_K_M".into()),
+            }
+        );
+        assert_eq!(models[1].family, None);
+        assert!(calls[0].1.contains("Bearer k-123"), "{}", calls[0].1);
+    }
+
+    #[test]
+    fn status_reads_version_and_loaded() {
+        let mut got = None;
+        serve(
+            |url| match url {
+                "https://a.example.com/api/version" => Some((200, r#"{"version":"0.5.7"}"#.into())),
+                "https://a.example.com/api/ps" => Some((
+                    200,
+                    json!({"models": [{"name": "llama3.1:8b", "size": 6000, "size_vram": 5000,
+                                       "expires_at": "2026-12-01T00:05:00Z"}]})
+                    .to_string(),
+                )),
+                _ => None,
+            },
+            || got = Some(block(status(&inst("a", "https://a.example.com", None)))),
+        );
+        let s = got.unwrap().unwrap();
+        assert_eq!(s.version, "0.5.7");
+        assert_eq!(s.base_url, "https://a.example.com/v1");
+        assert_eq!(
+            s.loaded,
+            vec![LoadedModel {
+                id: "llama3.1:8b".into(),
+                size: 6000,
+                size_vram: 5000,
+                expires_at: Some("2026-12-01T00:05:00Z".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn http_error_is_reported() {
+        let mut got = None;
+        serve(
+            |_| Some((500, "boom".into())),
+            || got = Some(block(status(&inst("a", "https://a.example.com", None)))),
+        );
+        let err = format!("{:#}", got.unwrap().unwrap_err());
+        assert!(err.contains("HTTP 500 boom"), "{err}");
+    }
+
+    #[test]
+    fn aggregate_tags_rows_and_keeps_going_on_error() {
+        let mut got = None;
+        serve(
+            |url| (url == "https://a.example.com/api/tags").then(|| (200, tags())),
+            || {
+                got = Some(block(models_by_instance(&[
+                    inst("willow", "https://a.example.com", None),
+                    inst("bragi", "https://b.example.com", None),
+                ])))
+            },
+        );
+        let rows = got.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].instance, "willow");
+        assert_eq!(rows[0].base_url, "https://a.example.com/v1");
+        assert_eq!(rows[0].models.len(), 2);
+        assert_eq!(rows[0].error, None);
+        assert_eq!(rows[1].instance, "bragi");
+        assert!(rows[1].models.is_empty());
+        assert!(rows[1].error.as_deref().unwrap().contains("HTTP 404"));
+    }
+
+    #[test]
+    fn provider_models_names_each_instance() {
+        let mut got = None;
+        serve(
+            |url| (url == "https://a.example.com/api/tags").then(|| (200, tags())),
+            || {
+                got = Some(block(provider_models(&[
+                    inst("willow", "https://a.example.com", None),
+                    inst("bragi", "https://b.example.com", None),
+                ])))
+            },
+        );
+        assert_eq!(
+            got.unwrap(),
+            vec![ProviderModels {
+                provider: "ollama-willow".into(),
+                base_url: "https://a.example.com/v1".into(),
+                models: vec!["qwen2.5-coder:7b".into(), "llama3.1:8b".into()],
+            }]
+        );
+    }
+}

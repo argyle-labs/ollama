@@ -66,7 +66,7 @@ Back up the config/data volume(s) above — that's the whole service state (stop
 
 ## With orca
 
-orca drives this plugin through the single generic `service.*` surface — no per-plugin tools:
+orca drives deployment through the single generic `service.*` surface:
 
 ```sh
 orca service.deploy ollama      # render + launch on any supported runtime
@@ -75,8 +75,26 @@ orca service.backup ollama      # location-agnostic backup (tar; PBS on Proxmox)
 orca service.configure ollama   # apply config via the upstream API
 ```
 
+### Instances
+
+orca manages any number of named Ollama instances, each reached by its https
+origin through Caddy (IPs, `localhost` and paths are rejected). The
+OpenAI-compatible API of an instance is `<origin>/v1`.
+
+```sh
+orca ollama.create --name willow --base-url https://ollama.example.com [--api-key …]
+orca ollama.list | ollama.detail --name willow | ollama.update | ollama.delete
+orca ollama.models.list --name willow   # GET /api/tags
+orca ollama.models.list                 # every enabled instance; per-instance errors inline
+orca ollama.status --name willow        # GET /api/version + /api/ps
+```
+
+`tools::published_providers()` returns one
+`{provider: "ollama-<name>", base_url: "<origin>/v1", models: [ids]}` entry per
+answering instance — the hook for core's LLM-provider seam (orca#1231/#1232).
+
 ## Layout
 
-- `src/` — the plugin (pure Rust): the `ServiceBackend` descriptor + `configure` / `status`.
+- `src/` — the plugin (pure Rust): the `ServiceBackend` descriptor, the instance registry and its tools (`tools.rs`), and the HTTP client (`api.rs`).
 - [CAPABILITIES.md](CAPABILITIES.md) — the service-backend contract checklist.
 - `assets/` — plugin icon.
