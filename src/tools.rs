@@ -631,6 +631,9 @@ mod tests {
                             .collect()
                     }
                     DbOp::Insert { row, .. } => {
+                        if store.rows.iter().any(|r| r.get("name") == row.get("name")) {
+                            return Err("UNIQUE constraint failed: endpoints.name".into());
+                        }
                         store.rows.push(row);
                         reply.affected = 1;
                     }
@@ -668,7 +671,9 @@ mod tests {
                     }
                     SecretOp::Get { name } => reply.value = store.secrets.get(&name).cloned(),
                     SecretOp::Exists { name } => reply.found = store.secrets.contains_key(&name),
-                    other => return Err(format!("unexpected secret op {other:?}")),
+                    SecretOp::Delete { name } => {
+                        store.secrets.remove(&name);
+                    }
                 }
                 serde_json::to_string(&reply)
             }
@@ -876,5 +881,151 @@ mod tests {
         assert_eq!(listed[1].error, None);
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].provider, "ollama-willow");
+    }
+
+    fn create_err(store: &Arc<Mutex<Store>>, args: CreateArgs) -> String {
+        let err = with_store(store, || block(ollama_create(args, &ctx())))
+            .err()
+            .expect("create must fail");
+        format!("{err:#}")
+    }
+
+    #[test]
+    fn create_rejects_invalid_base_url() {
+        let store = Arc::new(Mutex::new(Store::default()));
+        let msg = create_err(
+            &store,
+            CreateArgs {
+                base_url: "ftp://gpu.example.com".into(),
+                ..create("gpu", &[])
+            },
+        );
+        assert!(msg.contains("invalid base_url"), "{msg}");
+        assert!(store.lock().unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn create_normalizes_base_url() {
+        let store = Arc::new(Mutex::new(Store::default()));
+        let out = with_store(&store, || {
+            block(ollama_create(
+                CreateArgs {
+                    base_url: "https://GPU.Example.com/".into(),
+                    ..create("gpu", &[])
+                },
+                &ctx(),
+            ))
+            .unwrap()
+        });
+        assert_eq!(out.endpoint.base_url, "https://gpu.example.com");
+    }
+
+    #[test]
+    fn create_duplicate_name_maps_to_conflict() {
+        let store = Arc::new(Mutex::new(Store::default()));
+        with_store(&store, || {
+            block(ollama_create(create("gpu", &[]), &ctx())).unwrap()
+        });
+        let msg = create_err(&store, create("gpu", &[]));
+        assert!(
+            msg.contains("ollama endpoint 'gpu' already exists; use ollama.update"),
+            "{msg}"
+        );
+        assert_eq!(store.lock().unwrap().rows.len(), 1);
+    }
+
+    #[test]
+    fn create_rolls_back_row_when_secret_store_fails() {
+        let store = Arc::new(Mutex::new(Store {
+            sealed: vec![".gpu.".into()],
+            ..Default::default()
+        }));
+        let msg = create_err(
+            &store,
+            CreateArgs {
+                api_key: Some("k".into()),
+                ..create("gpu", &[])
+            },
+        );
+        assert!(msg.contains("vault sealed"), "{msg}");
+        assert!(!msg.contains("rollback of row also failed"), "{msg}");
+        assert!(store.lock().unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn update_applies_only_given_fields() {
+        let store = Arc::new(Mutex::new(Store::default()));
+        let out = with_store(&store, || {
+            block(ollama_create(create("gpu", &[]), &ctx())).unwrap();
+            block(ollama_update(
+                UpdateArgs {
+                    name: "gpu".into(),
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+                &ctx(),
+            ))
+            .unwrap()
+        });
+        assert_eq!(out.applied, ["enabled"]);
+        assert!(!out.endpoint.enabled);
+        assert_eq!(out.endpoint.base_url, "https://gpu.example.com");
+    }
+
+    #[test]
+    fn update_rejects_invalid_base_url() {
+        let store = Arc::new(Mutex::new(Store::default()));
+        let err = with_store(&store, || {
+            block(ollama_create(create("gpu", &[]), &ctx())).unwrap();
+            block(ollama_update(
+                UpdateArgs {
+                    name: "gpu".into(),
+                    base_url: Some("not a url".into()),
+                    ..Default::default()
+                },
+                &ctx(),
+            ))
+            .err()
+            .expect("update must fail")
+        });
+        assert!(format!("{err:#}").contains("invalid base_url"), "{err:#}");
+    }
+
+    #[test]
+    fn update_refuses_empty_change() {
+        let store = Arc::new(Mutex::new(Store::default()));
+        let err = with_store(&store, || {
+            block(ollama_create(create("gpu", &[]), &ctx())).unwrap();
+            block(ollama_update(
+                UpdateArgs {
+                    name: "gpu".into(),
+                    api_key: Some(String::new()),
+                    ..Default::default()
+                },
+                &ctx(),
+            ))
+            .err()
+            .expect("update must fail")
+        });
+        assert!(err.to_string().contains("no fields to update"), "{err}");
+    }
+
+    #[test]
+    fn models_list_missing_instance_is_not_found() {
+        let store = Arc::new(Mutex::new(Store::default()));
+        let err = with_store(&store, || {
+            block(ollama_models_list(
+                ModelsArgs {
+                    name: Some("ghost".into()),
+                },
+                &ctx(),
+            ))
+            .err()
+            .expect("missing instance must fail")
+        });
+        assert!(
+            format!("{err:#}").contains("ollama endpoint 'ghost' not registered"),
+            "{err:#}"
+        );
     }
 }
