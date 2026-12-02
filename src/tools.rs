@@ -41,13 +41,30 @@ fn instance(row: EndpointRow) -> Result<Instance> {
     })
 }
 
-fn enabled_instances() -> Result<Vec<Instance>> {
+fn enabled_rows() -> Result<Vec<EndpointRow>> {
     let mut rows: Vec<EndpointRow> = endpoint_db::list()?
         .into_iter()
         .filter(|r| r.enabled)
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
-    rows.into_iter().map(instance).collect()
+    Ok(rows)
+}
+
+/// Every enabled instance; a row whose key fails to resolve carries the error
+/// instead of failing the whole fleet.
+fn enabled_instances() -> Result<Vec<std::result::Result<Instance, InstanceModels>>> {
+    Ok(enabled_rows()?
+        .into_iter()
+        .map(|row| {
+            let (name, origin) = (row.name.clone(), row.base_url.clone());
+            instance(row).map_err(|e| InstanceModels {
+                instance: name,
+                base_url: openai_base_url(&origin),
+                models: Vec::new(),
+                error: Some(format!("resolving api_key: {e:#}")),
+            })
+        })
+        .collect())
 }
 
 fn entry(row: &EndpointRow) -> Result<EndpointEntry> {
@@ -216,7 +233,8 @@ pub async fn provider_models(instances: &[Instance]) -> Vec<ProviderModels> {
 
 /// [`provider_models`] over every enabled registered instance.
 pub async fn published_providers() -> Result<Vec<ProviderModels>> {
-    Ok(provider_models(&enabled_instances()?).await)
+    let instances: Vec<Instance> = enabled_instances()?.into_iter().flatten().collect();
+    Ok(provider_models(&instances).await)
 }
 
 #[orca_struct(args)]
@@ -234,24 +252,30 @@ pub struct ModelsOutput {
 /// Models pulled on one instance, or on every enabled instance.
 #[orca_tool(domain = "ollama", verb = "models.list", role = "read")]
 async fn ollama_models_list(args: ModelsArgs, _ctx: &ToolCtx) -> Result<ModelsOutput> {
-    let instances = match &args.name {
+    match &args.name {
         Some(name) => {
             let inst = instance(endpoint_db::require(name)?)?;
             let models = inst.client()?.models().await?;
-            return Ok(ModelsOutput {
+            Ok(ModelsOutput {
                 instances: vec![InstanceModels {
                     instance: inst.name,
                     base_url: openai_base_url(&inst.origin),
                     models,
                     error: None,
                 }],
-            });
+            })
         }
-        None => enabled_instances()?,
-    };
-    Ok(ModelsOutput {
-        instances: models_by_instance(&instances).await,
-    })
+        None => {
+            let mut out = Vec::new();
+            for inst in enabled_instances()? {
+                match inst {
+                    Ok(inst) => out.extend(models_by_instance(&[inst]).await),
+                    Err(row) => out.push(row),
+                }
+            }
+            Ok(ModelsOutput { instances: out })
+        }
+    }
 }
 
 #[orca_struct]
@@ -520,5 +544,114 @@ mod tests {
                 models: vec!["qwen2.5-coder:7b".into(), "llama3.1:8b".into()],
             }]
         );
+    }
+
+    fn db_rows(rows: &[EndpointRow]) -> Vec<plugin_toolkit::abi::DbRow> {
+        use plugin_toolkit::abi::{DbOp, DbReply};
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let sink = out.clone();
+        plugin_toolkit::capsink::with_cap_sink(
+            Box::new(move |_: &str, req: &str| {
+                if let Ok(DbOp::Insert { row, .. }) = serde_json::from_str(req) {
+                    sink.lock().unwrap().push(row);
+                }
+                serde_json::to_string(&DbReply {
+                    affected: 1,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())
+            }),
+            || rows.iter().for_each(|r| endpoint_db::insert(r).unwrap()),
+        );
+        let rows = out.lock().unwrap().clone();
+        rows
+    }
+
+    fn fleet_cap(
+        cap: &str,
+        req: &str,
+        rows: &[plugin_toolkit::abi::DbRow],
+    ) -> std::result::Result<String, String> {
+        use plugin_toolkit::abi::{DbOp, DbReply, SecretOp, SecretReply};
+        match cap {
+            "db.op" => {
+                let mut reply = DbReply::default();
+                match serde_json::from_str(req).map_err(|e| e.to_string())? {
+                    DbOp::List { .. } => reply.rows = rows.to_vec(),
+                    DbOp::Get { key_col, key, .. } => {
+                        let key = plugin_toolkit::abi::DbValue::Text(key);
+                        reply.rows = rows
+                            .iter()
+                            .filter(|r| r.get(&key_col) == Some(&key))
+                            .cloned()
+                            .collect()
+                    }
+                    other => return Err(format!("unexpected db op {}", other.kind())),
+                }
+                serde_json::to_string(&reply).map_err(|e| e.to_string())
+            }
+            "secret.op" => match serde_json::from_str(req).map_err(|e| e.to_string())? {
+                SecretOp::Get { name } if name.contains(".bragi.") => Err("vault locked".into()),
+                SecretOp::Get { .. } => {
+                    serde_json::to_string(&SecretReply::default()).map_err(|e| e.to_string())
+                }
+                other => Err(format!("unexpected secret op {other:?}")),
+            },
+            "http.request" => {
+                let req: Value = serde_json::from_str(req).unwrap();
+                let (status, body) = if req["url"] == "https://a.example.com/api/tags" {
+                    (200, tags())
+                } else {
+                    (404, "Not Found".into())
+                };
+                Ok(json!({"status": status, "headers": [], "body": body.into_bytes()}).to_string())
+            }
+            other => Err(format!("unexpected capability {other}")),
+        }
+    }
+
+    fn row(name: &str, base_url: &str) -> EndpointRow {
+        EndpointRow {
+            name: name.into(),
+            base_url: base_url.into(),
+            api_key: None,
+            routes: Default::default(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn fleet_survives_one_instance_secret_failure() {
+        let rows = db_rows(&[
+            row("bragi", "https://b.example.com"),
+            row("willow", "https://a.example.com"),
+        ]);
+        let (listed, providers) = plugin_toolkit::capsink::with_cap_sink(
+            Box::new(move |cap: &str, req: &str| fleet_cap(cap, req, &rows)),
+            || {
+                let listed = block(ollama_models_list(
+                    ModelsArgs { name: None },
+                    &plugin_toolkit::tool_manifest::minimal_ctx(),
+                ));
+                let providers = block(published_providers());
+                let single = block(ollama_models_list(
+                    ModelsArgs {
+                        name: Some("bragi".into()),
+                    },
+                    &plugin_toolkit::tool_manifest::minimal_ctx(),
+                ));
+                assert!(format!("{:#}", single.err().unwrap()).contains("vault locked"));
+                (listed.unwrap().instances, providers.unwrap())
+            },
+        );
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].instance, "bragi");
+        assert!(listed[0].models.is_empty());
+        assert!(listed[0].error.as_deref().unwrap().contains("vault locked"));
+        assert_eq!(listed[1].instance, "willow");
+        assert_eq!(listed[1].models.len(), 2);
+        assert_eq!(listed[1].error, None);
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].provider, "ollama-willow");
     }
 }
