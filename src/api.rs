@@ -6,7 +6,7 @@ use plugin_toolkit::serde::Deserialize;
 use std::net::IpAddr;
 use std::time::Duration;
 
-const REQUEST_TIMEOUT_SECS: u64 = 30;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ERROR_EXCERPT: usize = 256;
 
 pub struct Ollama {
@@ -88,9 +88,12 @@ struct PsModel {
 
 impl Ollama {
     pub fn new(origin: &str, api_key: Option<&str>) -> Result<Self> {
+        Self::with_timeout(origin, api_key, REQUEST_TIMEOUT)
+    }
+
+    pub fn with_timeout(origin: &str, api_key: Option<&str>, timeout: Duration) -> Result<Self> {
         let api_key = api_key.filter(|k| !k.is_empty()).map(str::to_string);
-        let mut builder =
-            ApiClientBuilder::new().timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
+        let mut builder = ApiClientBuilder::new().timeout(timeout);
         if let Some(key) = &api_key {
             builder = builder
                 .bearer(key)

@@ -1,5 +1,6 @@
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::secrets::{self, MissingSecret};
+use std::time::Duration;
 
 use crate::api::{openai_base_url, validate_base_url, LoadedModel, Model, Ollama};
 use crate::{endpoint_db, EndpointEntry, EndpointRow};
@@ -17,6 +18,10 @@ pub struct Instance {
 impl Instance {
     fn client(&self) -> Result<Ollama> {
         Ollama::new(&self.origin, self.api_key.as_deref())
+    }
+
+    fn aggregate_client(&self) -> Result<Ollama> {
+        Ollama::with_timeout(&self.origin, self.api_key.as_deref(), AGGREGATE_TIMEOUT)
     }
 }
 
@@ -162,11 +167,17 @@ pub struct InstanceModels {
     pub error: Option<String>,
 }
 
+/// Per-instance budget when fanning out. `http.request` is a synchronous
+/// round-trip on the plugin's single capability socket, so instances are
+/// queried one after another and the total is bounded by N x this, enforced
+/// core-side via `timeout_ms`.
+const AGGREGATE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Query every instance; one instance failing is reported in its row.
 pub async fn models_by_instance(instances: &[Instance]) -> Vec<InstanceModels> {
     let mut out = Vec::with_capacity(instances.len());
     for inst in instances {
-        let (models, error) = match async { inst.client()?.models().await }.await {
+        let (models, error) = match async { inst.aggregate_client()?.models().await }.await {
             Ok(m) => (m, None),
             Err(e) => (Vec::new(), Some(format!("{e:#}"))),
         };
@@ -428,6 +439,65 @@ mod tests {
         assert_eq!(rows[1].instance, "bragi");
         assert!(rows[1].models.is_empty());
         assert!(rows[1].error.as_deref().unwrap().contains("HTTP 404"));
+    }
+
+    #[test]
+    fn aggregate_bounds_each_instance_and_reports_timeouts() {
+        let budgets = Arc::new(Mutex::new(Vec::new()));
+        let log = budgets.clone();
+        let mut got = None;
+        plugin_toolkit::capsink::with_cap_sink(
+            Box::new(move |_: &str, req: &str| {
+                let req: Value = serde_json::from_str(req).unwrap();
+                log.lock().unwrap().push(req["timeout_ms"].as_u64());
+                if req["url"] == "https://good.example.com/api/tags" {
+                    return Ok(
+                        json!({"status": 200, "headers": [], "body": tags().into_bytes()})
+                            .to_string(),
+                    );
+                }
+                Err("\u{1e}http_timeout\u{1e}request timed out after 5000ms".into())
+            }),
+            || {
+                got = Some(block(models_by_instance(&[
+                    inst("slow1", "https://slow1.example.com", None),
+                    inst("good", "https://good.example.com", None),
+                    inst("slow2", "https://slow2.example.com", None),
+                ])))
+            },
+        );
+        assert_eq!(*budgets.lock().unwrap(), vec![Some(5000); 3]);
+        let rows = got.unwrap();
+        let names: Vec<_> = rows.iter().map(|r| r.instance.as_str()).collect();
+        assert_eq!(names, ["slow1", "good", "slow2"]);
+        assert_eq!(rows[1].models.len(), 2);
+        assert_eq!(rows[1].error, None);
+        for row in [&rows[0], &rows[2]] {
+            assert!(row.models.is_empty());
+            let err = row.error.as_deref().unwrap();
+            assert!(err.contains("timed out"), "{err}");
+        }
+    }
+
+    #[test]
+    fn single_instance_keeps_the_full_budget() {
+        let mut out = None;
+        plugin_toolkit::capsink::with_cap_sink(
+            Box::new(|_: &str, req: &str| {
+                let req: Value = serde_json::from_str(req).unwrap();
+                Err(format!("budget={}", req["timeout_ms"]))
+            }),
+            || {
+                out = Some(block(
+                    inst("a", "https://a.example.com", None)
+                        .client()
+                        .unwrap()
+                        .models(),
+                ))
+            },
+        );
+        let err = format!("{:#}", out.unwrap().unwrap_err());
+        assert!(err.contains("budget=30000"), "{err}");
     }
 
     #[test]
