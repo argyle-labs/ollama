@@ -66,7 +66,7 @@ Back up the config/data volume(s) above — that's the whole service state (stop
 
 ## With orca
 
-orca drives this plugin through the single generic `service.*` surface — no per-plugin tools:
+orca drives deployment through the single generic `service.*` surface:
 
 ```sh
 orca service.deploy ollama      # render + launch on any supported runtime
@@ -75,8 +75,31 @@ orca service.backup ollama      # location-agnostic backup (tar; PBS on Proxmox)
 orca service.configure ollama   # apply config via the upstream API
 ```
 
+### Instances
+
+orca manages any number of named Ollama instances, each reached by its https
+origin through Caddy. The OpenAI-compatible API of an instance is `<origin>/v1`.
+
+| Tool | Source | Behaviour |
+|---|---|---|
+| `ollama.list` / `ollama.detail` / `ollama.delete` | generated | registry rows |
+| `ollama.create` / `ollama.update` | hand-written | `--route kind=url` (repeatable); `base_url` validated (https FQDN origin, no IP/path/query/credentials) and normalized to a lowercase `https://<host>[:port]` origin |
+| `ollama.models.list [--name]` | hand-written | `GET /api/tags`; without `--name`, every enabled instance with a 5s budget each, queried sequentially (concurrency blocked on orca#1248); per-instance errors inline |
+| `ollama.status --name` | hand-written | `GET /api/version` + `/api/ps` |
+
+```sh
+orca ollama.create --name willow --base-url https://ollama.example.com [--api-key …] [--route lan=http://10.0.0.5:11434]
+orca ollama.models.list [--name willow]
+orca ollama.status --name willow
+```
+
+`tools::published_providers()` is a public library function returning
+`[{provider: "ollama-<name>", base_url: "<origin>/v1", models}]` for every
+enabled, reachable instance whose api_key resolved. Core does not call it yet
+(orca#1231/#1232).
+
 ## Layout
 
-- `src/` — the plugin (pure Rust): the `ServiceBackend` descriptor + `configure` / `status`.
+- `src/` — the plugin (pure Rust): the `ServiceBackend` descriptor, the instance registry and its tools (`tools.rs`), and the HTTP client (`api.rs`).
 - [CAPABILITIES.md](CAPABILITIES.md) — the service-backend contract checklist.
 - `assets/` — plugin icon.
