@@ -1,3 +1,4 @@
+use plugin_toolkit::logging::Redacted;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::secrets::{self, MissingSecret};
 
@@ -7,22 +8,25 @@ use crate::{endpoint_db, EndpointEntry, EndpointRow};
 pub const PROVIDER: &str = "ollama";
 
 /// A registered instance resolved to what a client needs.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Instance {
     pub name: String,
     pub origin: String,
-    pub api_key: Option<String>,
+    pub api_key: Option<Redacted<String>>,
 }
 
 impl Instance {
     fn client(&self) -> Result<Ollama> {
-        Ollama::new(&self.origin, self.api_key.as_deref())
+        Ollama::new(
+            &self.origin,
+            self.api_key.as_ref().map(|k| k.expose().as_str()),
+        )
     }
 }
 
-fn api_key(name: &str) -> Result<Option<String>> {
+fn api_key(name: &str) -> Result<Option<Redacted<String>>> {
     match secrets::resolve_scoped(PROVIDER, name, "api_key") {
-        Ok(key) => Ok(Some(key.expose_secret().clone())),
+        Ok(key) => Ok(Some(Redacted::new(key.expose_secret().clone()))),
         Err(e) if e.downcast_ref::<MissingSecret>().is_some() => Ok(None),
         Err(e) => Err(e),
     }
@@ -332,7 +336,7 @@ mod tests {
         Instance {
             name: name.into(),
             origin: origin.into(),
-            api_key: key.map(str::to_string),
+            api_key: key.map(|k| Redacted::new(k.to_string())),
         }
     }
 
@@ -409,6 +413,33 @@ mod tests {
                 expires_at: Some("2026-12-01T00:05:00Z".into()),
             }]
         );
+    }
+
+    #[test]
+    fn debug_never_prints_api_key() {
+        let out = format!(
+            "{:?}",
+            inst("a", "https://a.example.com", Some("sk-secret-9"))
+        );
+        assert!(!out.contains("sk-secret-9"), "{out}");
+    }
+
+    #[test]
+    fn aggregate_error_never_contains_api_key() {
+        let mut got = None;
+        serve(
+            |_| Some((401, "unauthorized".into())),
+            || {
+                got = Some(block(models_by_instance(&[inst(
+                    "a",
+                    "https://a.example.com",
+                    Some("sk-secret-9"),
+                )])))
+            },
+        );
+        let err = got.unwrap()[0].error.clone().unwrap();
+        assert!(err.contains("HTTP 401"), "{err}");
+        assert!(!err.contains("sk-secret-9"), "{err}");
     }
 
     #[test]
