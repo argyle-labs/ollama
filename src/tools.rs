@@ -1,6 +1,7 @@
 use plugin_toolkit::logging::Redacted;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::secrets::{self, MissingSecret};
+use std::time::Duration;
 
 use crate::api::{openai_base_url, validate_base_url, LoadedModel, Model, Ollama};
 use crate::{endpoint_db, EndpointEntry, EndpointRow};
@@ -22,6 +23,14 @@ impl Instance {
             self.api_key.as_ref().map(|k| k.expose().as_str()),
         )
     }
+
+    fn aggregate_client(&self) -> Result<Ollama> {
+        Ollama::with_timeout(
+            &self.origin,
+            self.api_key.as_ref().map(|k| k.expose().as_str()),
+            AGGREGATE_TIMEOUT,
+        )
+    }
 }
 
 fn api_key(name: &str) -> Result<Option<Redacted<String>>> {
@@ -40,13 +49,30 @@ fn instance(row: EndpointRow) -> Result<Instance> {
     })
 }
 
-fn enabled_instances() -> Result<Vec<Instance>> {
+fn enabled_rows() -> Result<Vec<EndpointRow>> {
     let mut rows: Vec<EndpointRow> = endpoint_db::list()?
         .into_iter()
         .filter(|r| r.enabled)
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
-    rows.into_iter().map(instance).collect()
+    Ok(rows)
+}
+
+/// Every enabled instance; a row whose key fails to resolve carries the error
+/// instead of failing the whole fleet.
+fn enabled_instances() -> Result<Vec<std::result::Result<Instance, InstanceModels>>> {
+    Ok(enabled_rows()?
+        .into_iter()
+        .map(|row| {
+            let (name, origin) = (row.name.clone(), row.base_url.clone());
+            instance(row).map_err(|e| InstanceModels {
+                instance: name,
+                base_url: openai_base_url(&origin),
+                models: Vec::new(),
+                error: Some(format!("resolving api_key: {e:#}")),
+            })
+        })
+        .collect())
 }
 
 fn entry(row: &EndpointRow) -> Result<EndpointEntry> {
@@ -183,11 +209,17 @@ pub struct InstanceModels {
     pub error: Option<String>,
 }
 
+/// Per-instance budget when fanning out. `http.request` is a synchronous
+/// round-trip on the plugin's single capability socket, so instances are
+/// queried one after another and the total is bounded by N x this, enforced
+/// core-side via `timeout_ms`.
+const AGGREGATE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Query every instance; one instance failing is reported in its row.
 pub async fn models_by_instance(instances: &[Instance]) -> Vec<InstanceModels> {
     let mut out = Vec::with_capacity(instances.len());
     for inst in instances {
-        let (models, error) = match async { inst.client()?.models().await }.await {
+        let (models, error) = match async { inst.aggregate_client()?.models().await }.await {
             Ok(m) => (m, None),
             Err(e) => (Vec::new(), Some(format!("{e:#}"))),
         };
@@ -226,7 +258,8 @@ pub async fn provider_models(instances: &[Instance]) -> Vec<ProviderModels> {
 
 /// [`provider_models`] over every enabled registered instance.
 pub async fn published_providers() -> Result<Vec<ProviderModels>> {
-    Ok(provider_models(&enabled_instances()?).await)
+    let instances: Vec<Instance> = enabled_instances()?.into_iter().flatten().collect();
+    Ok(provider_models(&instances).await)
 }
 
 #[orca_struct(args)]
@@ -244,24 +277,30 @@ pub struct ModelsOutput {
 /// Models pulled on one instance, or on every enabled instance.
 #[orca_tool(domain = "ollama", verb = "models.list", role = "read")]
 async fn ollama_models_list(args: ModelsArgs, _ctx: &ToolCtx) -> Result<ModelsOutput> {
-    let instances = match &args.name {
+    match &args.name {
         Some(name) => {
             let inst = instance(endpoint_db::require(name)?)?;
             let models = inst.client()?.models().await?;
-            return Ok(ModelsOutput {
+            Ok(ModelsOutput {
                 instances: vec![InstanceModels {
                     instance: inst.name,
                     base_url: openai_base_url(&inst.origin),
                     models,
                     error: None,
                 }],
-            });
+            })
         }
-        None => enabled_instances()?,
-    };
-    Ok(ModelsOutput {
-        instances: models_by_instance(&instances).await,
-    })
+        None => {
+            let mut out = Vec::new();
+            for inst in enabled_instances()? {
+                match inst {
+                    Ok(inst) => out.extend(models_by_instance(&[inst]).await),
+                    Err(row) => out.push(row),
+                }
+            }
+            Ok(ModelsOutput { instances: out })
+        }
+    }
 }
 
 #[orca_struct]
@@ -487,6 +526,65 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_bounds_each_instance_and_reports_timeouts() {
+        let budgets = Arc::new(Mutex::new(Vec::new()));
+        let log = budgets.clone();
+        let mut got = None;
+        plugin_toolkit::capsink::with_cap_sink(
+            Box::new(move |_: &str, req: &str| {
+                let req: Value = serde_json::from_str(req).unwrap();
+                log.lock().unwrap().push(req["timeout_ms"].as_u64());
+                if req["url"] == "https://good.example.com/api/tags" {
+                    return Ok(
+                        json!({"status": 200, "headers": [], "body": tags().into_bytes()})
+                            .to_string(),
+                    );
+                }
+                Err("\u{1e}http_timeout\u{1e}request timed out after 5000ms".into())
+            }),
+            || {
+                got = Some(block(models_by_instance(&[
+                    inst("slow1", "https://slow1.example.com", None),
+                    inst("good", "https://good.example.com", None),
+                    inst("slow2", "https://slow2.example.com", None),
+                ])))
+            },
+        );
+        assert_eq!(*budgets.lock().unwrap(), vec![Some(5000); 3]);
+        let rows = got.unwrap();
+        let names: Vec<_> = rows.iter().map(|r| r.instance.as_str()).collect();
+        assert_eq!(names, ["slow1", "good", "slow2"]);
+        assert_eq!(rows[1].models.len(), 2);
+        assert_eq!(rows[1].error, None);
+        for row in [&rows[0], &rows[2]] {
+            assert!(row.models.is_empty());
+            let err = row.error.as_deref().unwrap();
+            assert!(err.contains("timed out"), "{err}");
+        }
+    }
+
+    #[test]
+    fn single_instance_keeps_the_full_budget() {
+        let mut out = None;
+        plugin_toolkit::capsink::with_cap_sink(
+            Box::new(|_: &str, req: &str| {
+                let req: Value = serde_json::from_str(req).unwrap();
+                Err(format!("budget={}", req["timeout_ms"]))
+            }),
+            || {
+                out = Some(block(
+                    inst("a", "https://a.example.com", None)
+                        .client()
+                        .unwrap()
+                        .models(),
+                ))
+            },
+        );
+        let err = format!("{:#}", out.unwrap().unwrap_err());
+        assert!(err.contains("budget=30000"), "{err}");
+    }
+
+    #[test]
     fn provider_models_names_each_instance() {
         let mut got = None;
         serve(
@@ -512,15 +610,26 @@ mod tests {
     struct Store {
         rows: Vec<plugin_toolkit::abi::DbRow>,
         secrets: std::collections::HashMap<String, String>,
+        sealed: Vec<String>,
+        http: std::collections::HashMap<String, String>,
     }
 
     fn handle(store: &mut Store, cap: &str, req: &str) -> std::result::Result<String, String> {
-        use plugin_toolkit::abi::{DbOp, DbReply, SecretOp, SecretReply};
+        use plugin_toolkit::abi::{DbOp, DbReply, DbValue, SecretOp, SecretReply};
         let reply = match cap {
             "db.op" => {
                 let mut reply = DbReply::default();
                 match serde_json::from_str(req).map_err(|e| e.to_string())? {
                     DbOp::List { .. } => reply.rows = store.rows.clone(),
+                    DbOp::Get { key_col, key, .. } => {
+                        let key = DbValue::Text(key);
+                        reply.rows = store
+                            .rows
+                            .iter()
+                            .filter(|r| r.get(&key_col) == Some(&key))
+                            .cloned()
+                            .collect()
+                    }
                     DbOp::Insert { row, .. } => {
                         store.rows.push(row);
                         reply.affected = 1;
@@ -535,20 +644,44 @@ mod tests {
                             reply.affected = 1;
                         }
                     }
+                    DbOp::Delete { key_col, key, .. } => {
+                        let key = DbValue::Text(key);
+                        let before = store.rows.len();
+                        store.rows.retain(|r| r.get(&key_col) != Some(&key));
+                        reply.affected = (before - store.rows.len()) as u64;
+                    }
                     other => return Err(format!("unexpected db op {}", other.kind())),
                 }
                 serde_json::to_string(&reply)
             }
             "secret.op" => {
                 let mut reply = SecretReply::default();
-                match serde_json::from_str(req).map_err(|e| e.to_string())? {
+                let op: SecretOp = serde_json::from_str(req).map_err(|e| e.to_string())?;
+                if let SecretOp::Set { name, .. } | SecretOp::Get { name } = &op {
+                    if store.sealed.iter().any(|s| name.contains(s.as_str())) {
+                        return Err("vault sealed".into());
+                    }
+                }
+                match op {
                     SecretOp::Set { name, value, .. } => {
                         store.secrets.insert(name, value);
                     }
+                    SecretOp::Get { name } => reply.value = store.secrets.get(&name).cloned(),
                     SecretOp::Exists { name } => reply.found = store.secrets.contains_key(&name),
                     other => return Err(format!("unexpected secret op {other:?}")),
                 }
                 serde_json::to_string(&reply)
+            }
+            "http.request" => {
+                let req: Value = serde_json::from_str(req).map_err(|e| e.to_string())?;
+                let url = req["url"].as_str().unwrap_or_default();
+                let (status, body) = match store.http.get(url) {
+                    Some(b) => (200, b.clone()),
+                    None => (404, "Not Found".to_string()),
+                };
+                return Ok(
+                    json!({"status": status, "headers": [], "body": body.into_bytes()}).to_string(),
+                );
             }
             other => return Err(format!("unexpected capability {other}")),
         };
@@ -593,6 +726,16 @@ mod tests {
             base_url: "https://gpu.example.com".into(),
             api_key: None,
             routes: routes(specs),
+        }
+    }
+
+    fn row(name: &str, base_url: &str) -> EndpointRow {
+        EndpointRow {
+            name: name.into(),
+            base_url: base_url.into(),
+            api_key: None,
+            routes: Default::default(),
+            enabled: true,
         }
     }
 
@@ -696,5 +839,42 @@ mod tests {
         );
         assert!(msg.contains("rollback of row also failed"), "{msg}");
         assert!(msg.contains("delete exploded"), "{msg}");
+    }
+
+    #[test]
+    fn fleet_survives_one_instance_secret_failure() {
+        let store = Arc::new(Mutex::new(Store {
+            sealed: vec![".bragi.".into()],
+            http: [("https://a.example.com/api/tags".to_string(), tags())].into(),
+            ..Default::default()
+        }));
+        with_store(&store, || {
+            endpoint_db::insert(&row("bragi", "https://b.example.com")).unwrap();
+            endpoint_db::insert(&row("willow", "https://a.example.com")).unwrap();
+        });
+        let (listed, providers) = with_store(&store, || {
+            let listed = block(ollama_models_list(
+                ModelsArgs { name: None },
+                &plugin_toolkit::tool_manifest::minimal_ctx(),
+            ));
+            let providers = block(published_providers());
+            let single = block(ollama_models_list(
+                ModelsArgs {
+                    name: Some("bragi".into()),
+                },
+                &plugin_toolkit::tool_manifest::minimal_ctx(),
+            ));
+            assert!(format!("{:#}", single.err().unwrap()).contains("vault sealed"));
+            (listed.unwrap().instances, providers.unwrap())
+        });
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].instance, "bragi");
+        assert!(listed[0].models.is_empty());
+        assert!(listed[0].error.as_deref().unwrap().contains("vault sealed"));
+        assert_eq!(listed[1].instance, "willow");
+        assert_eq!(listed[1].models.len(), 2);
+        assert_eq!(listed[1].error, None);
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].provider, "ollama-willow");
     }
 }
