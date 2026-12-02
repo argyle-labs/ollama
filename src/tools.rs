@@ -93,8 +93,10 @@ async fn ollama_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<EndpointOutpu
     endpoint_db::insert(&row)
         .map_err(|e| plugin_toolkit::runtime::map_insert_conflict(e, PROVIDER, &row.name))?;
     if let Err(e) = endpoint_db::store_secrets(&row) {
-        endpoint_db::remove(&row.name)?;
-        return Err(e);
+        return Err(match endpoint_db::remove(&row.name) {
+            Ok(_) => e,
+            Err(rb) => anyhow!("{e:#}; rollback of row also failed: {rb:#}"),
+        });
     }
     Ok(EndpointOutput {
         endpoint: entry(&row)?,
@@ -450,5 +452,60 @@ mod tests {
                 models: vec!["qwen2.5-coder:7b".into(), "llama3.1:8b".into()],
             }]
         );
+    }
+
+    fn ctx() -> ToolCtx {
+        use plugin_toolkit::contract::config::{Config, Model};
+        ToolCtx::new(Arc::new(Config {
+            anthropic_api_key: None,
+            lmstudio_url: String::new(),
+            ollama_url: String::new(),
+            default_model: Model::LMStudio {
+                id: String::new(),
+                url: String::new(),
+            },
+            app_dir: std::env::temp_dir(),
+            memory_root: std::env::temp_dir(),
+            db_path: std::env::temp_dir().join("orca-ollama-test.db"),
+            ports: Default::default(),
+        }))
+    }
+
+    #[test]
+    fn create_keeps_store_error_when_rollback_fails() {
+        use plugin_toolkit::abi::{DbOp, DbReply};
+        let err = plugin_toolkit::capsink::with_cap_sink(
+            Box::new(|cap: &str, req: &str| match cap {
+                "db.op" => match serde_json::from_str(req).map_err(|e| e.to_string())? {
+                    DbOp::Insert { .. } => serde_json::to_string(&DbReply {
+                        affected: 1,
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string()),
+                    _ => Err("delete exploded".into()),
+                },
+                "secret.op" => Err("vault sealed".into()),
+                other => Err(format!("unexpected capability {other}")),
+            }),
+            || {
+                block(ollama_create(
+                    CreateArgs {
+                        name: "gpu".into(),
+                        base_url: "https://gpu.example.com".into(),
+                        api_key: Some("k".into()),
+                    },
+                    &ctx(),
+                ))
+                .err()
+                .expect("create must fail")
+            },
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            err.chain().any(|c| c.to_string().contains("vault sealed")),
+            "{msg}"
+        );
+        assert!(msg.contains("rollback of row also failed"), "{msg}");
+        assert!(msg.contains("delete exploded"), "{msg}");
     }
 }
