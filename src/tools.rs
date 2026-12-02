@@ -72,6 +72,11 @@ pub struct CreateArgs {
     /// Bearer token the instance's proxy requires, if any.
     #[arg(long)]
     pub api_key: Option<String>,
+    /// Reachable path(s), tried in order. Repeatable: `--route kind=url`
+    /// or a JSON object. e.g. `--route lan=http://10.0.0.5:8989`.
+    #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
+    #[serde(default)]
+    pub routes: Vec<Route>,
 }
 
 #[orca_struct]
@@ -87,7 +92,7 @@ async fn ollama_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<EndpointOutpu
         name: args.name,
         base_url: checked(&args.base_url)?,
         api_key: args.api_key.filter(|k| !k.is_empty()),
-        routes: Default::default(),
+        routes: Routes::from(args.routes),
         enabled: true,
     };
     endpoint_db::insert(&row)
@@ -112,6 +117,11 @@ pub struct UpdateArgs {
     /// New bearer token.
     #[arg(long)]
     pub api_key: Option<String>,
+    /// Replace the reachable-path set. Repeatable: `--route kind=url`
+    /// or a JSON object. Omit to leave routes unchanged.
+    #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
+    #[serde(default)]
+    pub routes: Vec<Route>,
     #[arg(long)]
     pub enabled: Option<bool>,
 }
@@ -125,6 +135,7 @@ pub struct UpdateOutput {
 /// Change a registered Ollama instance.
 #[orca_tool(domain = "ollama", verb = "update")]
 async fn ollama_update(args: UpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput> {
+    plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
     let mut row = endpoint_db::get(&args.name)?
         .ok_or_else(|| plugin_toolkit::runtime::missing_row_error(PROVIDER, &args.name))?;
     let mut applied = Vec::new();
@@ -135,6 +146,10 @@ async fn ollama_update(args: UpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput>
     if let Some(key) = args.api_key.filter(|k| !k.is_empty()) {
         row.api_key = Some(key);
         applied.push("api_key".to_string());
+    }
+    if !args.routes.is_empty() {
+        row.routes = Routes::from(args.routes);
+        applied.push("routes".to_string());
     }
     if let Some(v) = args.enabled {
         row.enabled = v;
@@ -450,5 +465,156 @@ mod tests {
                 models: vec!["qwen2.5-coder:7b".into(), "llama3.1:8b".into()],
             }]
         );
+    }
+
+    #[derive(Default)]
+    struct Store {
+        rows: Vec<plugin_toolkit::abi::DbRow>,
+        secrets: std::collections::HashMap<String, String>,
+    }
+
+    fn handle(store: &mut Store, cap: &str, req: &str) -> std::result::Result<String, String> {
+        use plugin_toolkit::abi::{DbOp, DbReply, SecretOp, SecretReply};
+        let reply = match cap {
+            "db.op" => {
+                let mut reply = DbReply::default();
+                match serde_json::from_str(req).map_err(|e| e.to_string())? {
+                    DbOp::List { .. } => reply.rows = store.rows.clone(),
+                    DbOp::Insert { row, .. } => {
+                        store.rows.push(row);
+                        reply.affected = 1;
+                    }
+                    DbOp::Update { key_col, row, .. } => {
+                        if let Some(r) = store
+                            .rows
+                            .iter_mut()
+                            .find(|r| r.get(&key_col) == row.get(&key_col))
+                        {
+                            *r = row;
+                            reply.affected = 1;
+                        }
+                    }
+                    other => return Err(format!("unexpected db op {}", other.kind())),
+                }
+                serde_json::to_string(&reply)
+            }
+            "secret.op" => {
+                let mut reply = SecretReply::default();
+                match serde_json::from_str(req).map_err(|e| e.to_string())? {
+                    SecretOp::Set { name, value, .. } => {
+                        store.secrets.insert(name, value);
+                    }
+                    SecretOp::Exists { name } => reply.found = store.secrets.contains_key(&name),
+                    other => return Err(format!("unexpected secret op {other:?}")),
+                }
+                serde_json::to_string(&reply)
+            }
+            other => return Err(format!("unexpected capability {other}")),
+        };
+        reply.map_err(|e| e.to_string())
+    }
+
+    fn with_store<R>(store: &Arc<Mutex<Store>>, body: impl FnOnce() -> R) -> R {
+        let s = store.clone();
+        plugin_toolkit::capsink::with_cap_sink(
+            Box::new(move |cap: &str, req: &str| handle(&mut s.lock().unwrap(), cap, req)),
+            body,
+        )
+    }
+
+    fn ctx() -> ToolCtx {
+        use plugin_toolkit::contract::config::{Config, Model};
+        ToolCtx::new(Arc::new(Config {
+            anthropic_api_key: None,
+            lmstudio_url: String::new(),
+            ollama_url: String::new(),
+            default_model: Model::LMStudio {
+                id: String::new(),
+                url: String::new(),
+            },
+            app_dir: std::env::temp_dir(),
+            memory_root: std::env::temp_dir(),
+            db_path: std::env::temp_dir().join("orca-ollama-test.db"),
+            ports: Default::default(),
+        }))
+    }
+
+    fn routes(specs: &[&str]) -> Vec<Route> {
+        specs
+            .iter()
+            .map(|s| route::parse_route(s).unwrap())
+            .collect()
+    }
+
+    fn create(name: &str, specs: &[&str]) -> CreateArgs {
+        CreateArgs {
+            name: name.into(),
+            base_url: "https://gpu.example.com".into(),
+            api_key: None,
+            routes: routes(specs),
+        }
+    }
+
+    #[test]
+    fn create_stores_routes() {
+        let store = Arc::new(Mutex::new(Store::default()));
+        let want = Routes::from(routes(&["lan=http://10.0.0.5:11434"]));
+        let out = with_store(&store, || {
+            block(ollama_create(
+                create("gpu", &["lan=http://10.0.0.5:11434"]),
+                &ctx(),
+            ))
+            .unwrap()
+        });
+        assert_eq!(out.endpoint.routes, want);
+        let stored = with_store(&store, || endpoint_db::get("gpu"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.routes, want);
+    }
+
+    #[test]
+    fn update_applies_routes_in_generated_order() {
+        let store = Arc::new(Mutex::new(Store::default()));
+        let want = Routes::from(routes(&["wg=http://10.9.0.5:11434"]));
+        let out = with_store(&store, || {
+            block(ollama_create(create("gpu", &[]), &ctx())).unwrap();
+            block(ollama_update(
+                UpdateArgs {
+                    name: "gpu".into(),
+                    base_url: Some("https://gpu2.example.com".into()),
+                    api_key: Some("k".into()),
+                    routes: routes(&["wg=http://10.9.0.5:11434"]),
+                    enabled: Some(false),
+                },
+                &ctx(),
+            ))
+            .unwrap()
+        });
+        assert_eq!(out.applied, ["base_url", "api_key", "routes", "enabled"]);
+        assert_eq!(out.endpoint.routes, want);
+        let stored = with_store(&store, || endpoint_db::get("gpu"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.routes, want);
+    }
+
+    #[test]
+    fn update_rejects_invalid_name() {
+        let store = Arc::new(Mutex::new(Store::default()));
+        let err = with_store(&store, || {
+            block(ollama_update(
+                UpdateArgs {
+                    name: "Bad Name".into(),
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                &ctx(),
+            ))
+        });
+        let Err(err) = err else {
+            panic!("bad name accepted")
+        };
+        assert!(err.to_string().contains("invalid endpoint name"), "{err}");
     }
 }
