@@ -175,14 +175,16 @@ pub fn openai_base_url(origin: &str) -> String {
     format!("{}/v1", origin.trim_end_matches('/'))
 }
 
-/// Accept only `https://<fqdn>[:port][/]` and return the origin without the
-/// trailing slash. IPs, bare hostnames, `localhost`, userinfo and any path are
+/// Accept only `https://<fqdn>[:port][/]` and return the normalized origin:
+/// lowercase scheme and host, no trailing slash, no trailing root dot. IPs, bare hostnames, `localhost`, userinfo and any path are
 /// rejected: instances are reached by their TLS name through Caddy. Hosts must
 /// be ASCII; IDNs are supplied as punycode.
 pub fn validate_base_url(url: &str) -> Result<String, String> {
     let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| format!("`{url}` is not https"))?;
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| format!("`{url}` must use the https scheme"))?;
     if url.chars().any(char::is_whitespace) {
         return Err(format!("`{url}` contains whitespace"));
     }
@@ -199,7 +201,7 @@ pub fn validate_base_url(url: &str) -> Result<String, String> {
     if authority.starts_with('[') {
         return Err(format!("`{url}` uses an IP address, not an FQDN"));
     }
-    let host = match authority.rsplit_once(':') {
+    let (host, port) = match authority.rsplit_once(':') {
         Some((h, port)) => {
             let port = port
                 .parse::<u16>()
@@ -207,14 +209,15 @@ pub fn validate_base_url(url: &str) -> Result<String, String> {
             if port == 0 {
                 return Err(format!("`{url}` has an invalid port"));
             }
-            h
+            (h, Some(port))
         }
-        None => authority,
+        None => (authority, None),
     };
     if host.parse::<IpAddr>().is_ok() {
         return Err(format!("`{url}` uses an IP address, not an FQDN"));
     }
-    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let labels: Vec<&str> = host.split('.').collect();
     let valid_label = |l: &&str| {
         !l.is_empty()
             && l.len() <= 63
@@ -232,7 +235,10 @@ pub fn validate_base_url(url: &str) -> Result<String, String> {
     {
         return Err(format!("`{url}` uses an IP address, not an FQDN"));
     }
-    Ok(url.trim_end_matches('/').to_string())
+    Ok(match port {
+        Some(port) => format!("https://{host}:{port}"),
+        None => format!("https://{host}"),
+    })
 }
 
 #[cfg(test)]
@@ -246,7 +252,18 @@ mod tests {
             "https://ollama.scottkey.me"
         );
         assert!(validate_base_url("https://ollama.example.com:8443").is_ok());
-        assert!(validate_base_url("https://ollama.example.com.").is_ok());
+        assert_eq!(
+            validate_base_url("https://ollama.example.com.").unwrap(),
+            "https://ollama.example.com"
+        );
+        assert_eq!(
+            validate_base_url("HTTPS://ollama.example.com:8443/").unwrap(),
+            "https://ollama.example.com:8443"
+        );
+        assert_eq!(
+            validate_base_url("https://Ollama.EXAMPLE.com").unwrap(),
+            "https://ollama.example.com"
+        );
         assert!(validate_base_url("https://xn--bcher-kva.example.com").is_ok());
     }
 
@@ -269,6 +286,12 @@ mod tests {
             "https://bücher.example.com",
             "https://-bad.example.com",
             "https://ollama .example.com",
+            "https://h.example.com..",
+            "https://h.example.com..:8443",
+            "https://.",
+            "https://ollama.example.com:",
+            "ftp://ollama.example.com",
+            "ollama.example.com",
         ] {
             assert!(validate_base_url(bad).is_err(), "accepted {bad:?}");
         }

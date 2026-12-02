@@ -337,6 +337,14 @@ mod tests {
     }
 
     #[test]
+    fn create_and_update_store_normalized_origin() {
+        assert_eq!(
+            checked("HTTPS://A.Example.COM.:8443/").unwrap(),
+            "https://a.example.com:8443"
+        );
+    }
+
+    #[test]
     fn models_parse_tags_details() {
         let mut got = None;
         let calls = serve(
