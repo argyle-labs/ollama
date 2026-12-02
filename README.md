@@ -78,20 +78,25 @@ orca service.configure ollama   # apply config via the upstream API
 ### Instances
 
 orca manages any number of named Ollama instances, each reached by its https
-origin through Caddy (IPs, `localhost` and paths are rejected). The
-OpenAI-compatible API of an instance is `<origin>/v1`.
+origin through Caddy. The OpenAI-compatible API of an instance is `<origin>/v1`.
+
+| Tool | Source | Behaviour |
+|---|---|---|
+| `ollama.list` / `ollama.detail` / `ollama.delete` | generated | registry rows |
+| `ollama.create` / `ollama.update` | hand-written | `--route kind=url` (repeatable); `base_url` validated (https FQDN origin, no IP/path/query/credentials) and normalized to a lowercase `https://<host>[:port]` origin |
+| `ollama.models.list [--name]` | hand-written | `GET /api/tags`; without `--name`, every enabled instance with a 5s budget each, queried sequentially (concurrency blocked on orca#1248); per-instance errors inline |
+| `ollama.status --name` | hand-written | `GET /api/version` + `/api/ps` |
 
 ```sh
-orca ollama.create --name willow --base-url https://ollama.example.com [--api-key …]
-orca ollama.list | ollama.detail --name willow | ollama.update | ollama.delete
-orca ollama.models.list --name willow   # GET /api/tags
-orca ollama.models.list                 # every enabled instance; per-instance errors inline
-orca ollama.status --name willow        # GET /api/version + /api/ps
+orca ollama.create --name willow --base-url https://ollama.example.com [--api-key …] [--route lan=http://10.0.0.5:11434]
+orca ollama.models.list [--name willow]
+orca ollama.status --name willow
 ```
 
-`tools::published_providers()` returns one
-`{provider: "ollama-<name>", base_url: "<origin>/v1", models: [ids]}` entry per
-answering instance — the hook for core's LLM-provider seam (orca#1231/#1232).
+`tools::published_providers()` is a public library function returning
+`[{provider: "ollama-<name>", base_url: "<origin>/v1", models}]` for every
+enabled, reachable instance whose api_key resolved. Core does not call it yet
+(orca#1231/#1232).
 
 ## Layout
 

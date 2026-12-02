@@ -13,6 +13,13 @@ generic `service.*` surface, plus `ollama.*` tools for the instance registry. Ru
 > in orca today (`service.list` shows it). `workload_spec`/`configure`/`status`
 > are being filled in per plugin.
 
+## Instance registry tools
+- `ollama.list` / `ollama.detail` / `ollama.delete` — generated
+- `ollama.create` / `ollama.update` — hand-written; `--route`; `base_url` validated and normalized to a lowercase https origin
+- `ollama.models.list [--name]` — one instance, or every enabled instance at 5s each, sequential (concurrency blocked on orca#1248); per-instance errors inline
+- `ollama.status --name` — version + loaded models
+- `tools::published_providers()` — public library function returning `[{provider: "ollama-<name>", base_url: "<origin>/v1", models}]` for enabled, reachable instances whose key resolved; core does not call it yet (orca#1231/#1232)
+
 ## Provided generically by orca (NO code here)
 - `deploy` — `service.deploy` → `deploy_target.launch(WorkloadSpec)`
 - `backup` / `restore` — pluggable `BackupMethod` (tar; **PBS** for Proxmox guests)
