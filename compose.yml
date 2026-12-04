@@ -1,10 +1,11 @@
 # Ollama — local LLM runtime.
 # docs: docs/ollama.md
 #
-# Serves the API on :11434. Uncomment the GPU block for NVIDIA acceleration.
+# Serves the API on :11434. For AMD set OLLAMA_IMAGE=ollama/ollama:rocm and
+# uncomment the AMD devices; for NVIDIA uncomment the NVIDIA block.
 services:
   ollama:
-    image: ollama/ollama
+    image: ${OLLAMA_IMAGE:-ollama/ollama}
     container_name: ollama
     restart: unless-stopped
     ports:
@@ -24,3 +25,7 @@ services:
     #         - driver: nvidia
     #           count: all
     #           capabilities: [gpu]
+    # GPU (AMD, ROCm image) — the host needs the amdgpu kernel driver.
+    # devices:
+    #   - /dev/kfd
+    #   - /dev/dri

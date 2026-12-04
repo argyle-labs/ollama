@@ -129,6 +129,25 @@ impl Ollama {
             .map_err(|e| anyhow!("{op}: unexpected response: {e}"))
     }
 
+    /// Pull `model` and wait for it to finish (`stream: false`).
+    pub async fn pull(&self, model: &str) -> Result<()> {
+        let op = format!("POST /api/pull {model}");
+        let body = plugin_toolkit::serde_json::json!({"model": model, "stream": false});
+        let resp = self
+            .http
+            .post(format!("{}/api/pull", self.origin))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("{op}: {}", self.excerpt(&e.to_string())))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("{op}: HTTP {status} {}", self.excerpt(&body));
+        }
+        Ok(())
+    }
+
     pub async fn models(&self) -> Result<Vec<Model>> {
         let tags: Tags = self.get("/api/tags").await?;
         Ok(tags

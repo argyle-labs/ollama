@@ -19,7 +19,7 @@ path = "src/main.rs"
 # Registers a ServiceBackend plus the `ollama.*` instance tools over the orca
 # socket and reaches the whole orca system through plugin-toolkit alone.
 [dependencies]
-plugin-toolkit = { version = ">=0.2.5-rc.2", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "delegated-http"] }
+plugin-toolkit = { version = ">=0.2.6-rc.2", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "delegated-http"] }
 
 [dev-dependencies]
 tokio    = { version = "1", features = ["rt"] }
