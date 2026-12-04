@@ -52,7 +52,29 @@ impl Gpu {
 #[serde(crate = "plugin_toolkit::serde", deny_unknown_fields)]
 pub struct OllamaConfig {
     #[serde(default)]
-    pub models: Vec<String>,
+    pub models: Vec<ModelName>,
+}
+
+/// A non-blank model reference such as `llama3.1:8b`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(crate = "plugin_toolkit::serde", try_from = "String")]
+pub struct ModelName(String);
+
+impl TryFrom<String> for ModelName {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if name.trim().is_empty() {
+            return Err("model name must not be blank".to_string());
+        }
+        Ok(Self(name))
+    }
+}
+
+impl std::fmt::Display for ModelName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// ollama backend. Holds the provider name and host GPU vendor; per-instance
@@ -132,17 +154,24 @@ pub async fn apply_config(routes: &Routes, config: &str) -> Result<(), ServiceEr
         .map_err(|e| ServiceError::Other(format!("invalid ollama config: {e}")))?;
     let client = client(routes, Some(PULL_TIMEOUT))?;
     for (i, model) in config.models.iter().enumerate() {
-        let Err(err) = client.pull(model).await else {
+        let Err(err) = client.pull(&model.0).await else {
             continue;
         };
         let (reason, caller_error) = match err {
             PullError::UnknownModel(m) => (m, true),
             PullError::Failed(m) => (m, false),
         };
+        let list = |names: &[ModelName]| {
+            names
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let msg = format!(
             "pull of `{model}` failed: {reason}; pulled: [{}]; not attempted: [{}]",
-            config.models[..i].join(", "),
-            config.models[i + 1..].join(", "),
+            list(&config.models[..i]),
+            list(&config.models[i + 1..]),
         );
         return Err(if caller_error {
             ServiceError::Other(msg)
@@ -469,5 +498,21 @@ mod tests {
             .to_string()
             .contains("invalid ollama config"));
         assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn configure_rejects_blank_model_names() {
+        for config in [
+            r#"{"models": [""]}"#,
+            r#"{"models": ["llama3.1:8b", "  "]}"#,
+        ] {
+            let (res, seen) = serve(
+                |_, _| (200, String::new()),
+                || block(apply_config(&routes(), config)),
+            );
+            let err = res.unwrap_err().to_string();
+            assert!(err.contains("model name must not be blank"), "{err}");
+            assert!(seen.is_empty());
+        }
     }
 }
