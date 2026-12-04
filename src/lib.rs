@@ -213,9 +213,7 @@ impl ServiceBackend for OllamaBackend {
         self.provider
     }
 
-    /// Runtimes ollama can be placed on: the workload is an OCI image.
-    /// `service.deploy` hands the `workload_spec` below to a matching deploy
-    /// target — this backend never drives docker itself.
+    /// Container runtimes only: the workload is an OCI image.
     fn runtimes(&self) -> Vec<Runtime> {
         vec![Runtime::Docker, Runtime::Podman]
     }
