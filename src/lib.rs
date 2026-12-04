@@ -39,6 +39,16 @@ pub enum Gpu {
 }
 
 impl Gpu {
+    /// Parse the `OLLAMA_GPU` setting; unset means [`Gpu::None`].
+    pub fn from_setting(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None => Ok(Gpu::None),
+            Some(v) => {
+                <Gpu as clap::ValueEnum>::from_str(v, true).map_err(|e| format!("OLLAMA_GPU: {e}"))
+            }
+        }
+    }
+
     pub fn image(self) -> &'static str {
         match self {
             Gpu::Amd => ROCM_IMAGE,
@@ -514,5 +524,44 @@ mod tests {
             assert!(err.contains("model name must not be blank"), "{err}");
             assert!(seen.is_empty());
         }
+    }
+
+    #[test]
+    fn gpu_setting_parses() {
+        assert_eq!(Gpu::from_setting(None), Ok(Gpu::None));
+        assert_eq!(Gpu::from_setting(Some("amd")), Ok(Gpu::Amd));
+        assert_eq!(Gpu::from_setting(Some("NVIDIA")), Ok(Gpu::Nvidia));
+        assert_eq!(Gpu::from_setting(Some("none")), Ok(Gpu::None));
+        let err = Gpu::from_setting(Some("intel")).unwrap_err();
+        assert!(err.starts_with("OLLAMA_GPU:"), "{err}");
+    }
+
+    #[test]
+    fn configure_reports_progress_when_a_later_pull_fails() {
+        let calls = Arc::new(Mutex::new(0));
+        let count = calls.clone();
+        let (res, seen) = serve(
+            move |_, _| {
+                let mut n = count.lock().unwrap();
+                *n += 1;
+                match *n {
+                    2 => (500, "disk full".into()),
+                    _ => (200, json!({"status": "success"}).to_string()),
+                }
+            },
+            || {
+                block(apply_config(
+                    &routes(),
+                    r#"{"models": ["a", "b", "c", "d"]}"#,
+                ))
+            },
+        );
+        let err = res.unwrap_err();
+        assert!(matches!(err, ServiceError::Transport(_)), "{err:?}");
+        let err = err.to_string();
+        assert!(err.contains("pull of `b` failed"), "{err}");
+        assert!(err.contains("HTTP 500 disk full"), "{err}");
+        assert!(err.contains("pulled: [a]; not attempted: [c, d]"), "{err}");
+        assert_eq!(seen.len(), 2);
     }
 }
