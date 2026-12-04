@@ -19,7 +19,7 @@ use plugin_toolkit::service::{
     ServiceStatus, WorkloadSpec,
 };
 
-use crate::api::Ollama;
+use crate::api::{Ollama, PullError};
 
 pub const PORT: u16 = 11434;
 pub const DATA_PATH: &str = "/root/.ollama";
@@ -125,15 +125,30 @@ fn client(routes: &Routes, timeout: Option<Duration>) -> Result<Ollama, ServiceE
     made.map_err(|e| ServiceError::Other(e.to_string()))
 }
 
+/// Pulls in order and stops at the first failure, naming what was pulled,
+/// the model that failed and what was never attempted.
 pub async fn apply_config(routes: &Routes, config: &str) -> Result<(), ServiceError> {
     let config: OllamaConfig = plugin_toolkit::serde_json::from_str(config)
         .map_err(|e| ServiceError::Other(format!("invalid ollama config: {e}")))?;
     let client = client(routes, Some(PULL_TIMEOUT))?;
-    for model in &config.models {
-        client
-            .pull(model)
-            .await
-            .map_err(|e| ServiceError::Transport(e.to_string()))?;
+    for (i, model) in config.models.iter().enumerate() {
+        let Err(err) = client.pull(model).await else {
+            continue;
+        };
+        let (reason, caller_error) = match err {
+            PullError::UnknownModel(m) => (m, true),
+            PullError::Failed(m) => (m, false),
+        };
+        let msg = format!(
+            "pull of `{model}` failed: {reason}; pulled: [{}]; not attempted: [{}]",
+            config.models[..i].join(", "),
+            config.models[i + 1..].join(", "),
+        );
+        return Err(if caller_error {
+            ServiceError::Other(msg)
+        } else {
+            ServiceError::Transport(msg)
+        });
     }
     Ok(())
 }
@@ -434,8 +449,12 @@ mod tests {
             |_, _| (404, "pull model manifest: file does not exist".into()),
             || block(apply_config(&routes(), r#"{"models": ["nope", "later"]}"#)),
         );
-        let err = res.unwrap_err().to_string();
+        let err = res.unwrap_err();
+        assert!(matches!(err, ServiceError::Other(_)), "{err:?}");
+        let err = err.to_string();
+        assert!(err.contains("pull of `nope` failed"), "{err}");
         assert!(err.contains("HTTP 404"), "{err}");
+        assert!(err.contains("pulled: []; not attempted: [later]"), "{err}");
         assert_eq!(seen.len(), 1);
     }
 
