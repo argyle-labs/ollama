@@ -79,12 +79,27 @@ impl OllamaBackend {
 
 // TODO(orca#1292): pass the GPU devices (/dev/kfd + /dev/dri for amd, the
 // nvidia runtime for nvidia) once WorkloadSpec can carry devices.
-pub fn workload(gpu: Gpu, instance: &str, routes: &Routes) -> WorkloadSpec {
+/// `<lan_v4 ip>:<port>:11434`. The API is unauthenticated, so it is bound to
+/// the LAN address only; with no IP `lan_v4` route there is nothing safe to bind.
+fn publish(routes: &Routes) -> Result<String, ServiceError> {
+    let lan = routes.find_kind("lan_v4").ok_or_else(|| {
+        ServiceError::Other("ollama needs a lan_v4 route to bind its API to".to_string())
+    })?;
+    let ip: std::net::Ipv4Addr = lan.value.parse().map_err(|_| {
+        ServiceError::Other(format!(
+            "ollama lan_v4 route host `{}` is not an IPv4 address",
+            lan.value
+        ))
+    })?;
+    Ok(format!("{ip}:{}:{PORT}", lan.port.unwrap_or(PORT)))
+}
+
+pub fn workload(gpu: Gpu, instance: &str, routes: &Routes) -> Result<WorkloadSpec, ServiceError> {
     let env = |key: &str, value: String| EnvVar {
         key: key.to_string(),
         value,
     };
-    WorkloadSpec {
+    Ok(WorkloadSpec {
         name: instance.to_string(),
         image: Some(gpu.image().to_string()),
         env: vec![
@@ -92,8 +107,8 @@ pub fn workload(gpu: Gpu, instance: &str, routes: &Routes) -> WorkloadSpec {
             env("OLLAMA_KEEP_ALIVE", KEEP_ALIVE.to_string()),
         ],
         mounts: vec![Mount::bind(format!("/opt/{instance}/ollama"), DATA_PATH)],
-        ports: vec![format!("{}:{PORT}", routes.publish_port(PORT))],
-    }
+        ports: vec![publish(routes)?],
+    })
 }
 
 fn client(routes: &Routes, timeout: Option<Duration>) -> Result<Ollama, ServiceError> {
@@ -179,7 +194,7 @@ impl ServiceBackend for OllamaBackend {
     ) -> BoxFuture<'a, Result<WorkloadSpec, ServiceError>> {
         Box::pin(async move {
             match runtime {
-                Runtime::Docker | Runtime::Podman => Ok(workload(self.gpu, instance, routes)),
+                Runtime::Docker | Runtime::Podman => workload(self.gpu, instance, routes),
                 other => Err(ServiceError::Unsupported(
                     format!("workload_spec({})", other.as_str()),
                     self.provider.to_string(),
@@ -298,7 +313,7 @@ mod tests {
         let spec = block(b.workload_spec(Runtime::Docker, "llm", &routes())).unwrap();
         assert_eq!(spec.name, "llm");
         assert_eq!(spec.image.as_deref(), Some("ollama/ollama:rocm"));
-        assert_eq!(spec.ports, vec!["21434:11434".to_string()]);
+        assert_eq!(spec.ports, vec!["10.0.0.5:21434:11434".to_string()]);
         let env: Vec<_> = spec
             .env
             .iter()
@@ -319,9 +334,24 @@ mod tests {
     #[test]
     fn podman_defaults_port_and_plain_image() {
         let b = OllamaBackend::new("ollama");
-        let spec = block(b.workload_spec(Runtime::Podman, "ollama", &Routes::new())).unwrap();
+        let routes: Routes = vec![Route::new("lan_v4", "http", "10.0.0.7", None)].into();
+        let spec = block(b.workload_spec(Runtime::Podman, "ollama", &routes)).unwrap();
         assert_eq!(spec.image.as_deref(), Some("ollama/ollama"));
-        assert_eq!(spec.ports, vec!["11434:11434".to_string()]);
+        assert_eq!(spec.ports, vec!["10.0.0.7:11434:11434".to_string()]);
+    }
+
+    #[test]
+    fn refuses_to_publish_on_all_interfaces() {
+        let b = OllamaBackend::new("ollama");
+        let fqdn: Routes = vec![Route::new("lan_v4", "http", "ollama.lan", Some(11434))].into();
+        let none = Routes::new();
+        for (routes, want) in [
+            (fqdn, "not an IPv4 address"),
+            (none, "needs a lan_v4 route"),
+        ] {
+            let err = block(b.workload_spec(Runtime::Docker, "ollama", &routes)).unwrap_err();
+            assert!(err.to_string().contains(want), "{err}");
+        }
     }
 
     #[test]

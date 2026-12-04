@@ -1,7 +1,8 @@
 # Ollama — local LLM runtime.
 # docs: docs/ollama.md
 #
-# Serves the API on :11434. For AMD set OLLAMA_IMAGE=ollama/ollama:rocm and
+# Serves the unauthenticated API on OLLAMA_BIND:11434 (set it to the LAN IP;
+# default loopback). For AMD set OLLAMA_IMAGE=ollama/ollama:rocm and
 # uncomment the AMD devices; for NVIDIA uncomment the NVIDIA block.
 services:
   ollama:
@@ -9,7 +10,7 @@ services:
     container_name: ollama
     restart: unless-stopped
     ports:
-      - "11434:11434"
+      - "${OLLAMA_BIND:-127.0.0.1}:11434:11434"
     volumes:
       - ${OLLAMA_DATA:-./ollama}:/root/.ollama
     environment:
