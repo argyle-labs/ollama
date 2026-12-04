@@ -10,6 +10,7 @@ services:
     container_name: ollama
     restart: unless-stopped
     ports:
+      # never 0.0.0.0, the API is unauthenticated
       - "${OLLAMA_BIND:-127.0.0.1}:11434:11434"
     volumes:
       - ${OLLAMA_DATA:-./ollama}:/root/.ollama
