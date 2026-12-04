@@ -117,12 +117,17 @@ fn publish(routes: &Routes) -> Result<String, ServiceError> {
     let lan = routes.find_kind("lan_v4").ok_or_else(|| {
         ServiceError::Other("ollama needs a lan_v4 route to bind its API to".to_string())
     })?;
-    let ip: std::net::Ipv4Addr = lan.value.parse().map_err(|_| {
-        ServiceError::Other(format!(
-            "ollama lan_v4 route host `{}` is not an IPv4 address",
-            lan.value
-        ))
-    })?;
+    let ip = lan
+        .value
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .filter(|ip| !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast()))
+        .ok_or_else(|| {
+            ServiceError::Other(format!(
+                "ollama lan_v4 route host `{}` is not a unicast IPv4 address",
+                lan.value
+            ))
+        })?;
     Ok(format!("{ip}:{}:{PORT}", lan.port.unwrap_or(PORT)))
 }
 
@@ -397,8 +402,10 @@ mod tests {
         let b = OllamaBackend::new("ollama");
         let fqdn: Routes = vec![Route::new("lan_v4", "http", "ollama.lan", Some(11434))].into();
         let none = Routes::new();
+        let any: Routes = vec![Route::new("lan_v4", "http", "0.0.0.0", Some(11434))].into();
         for (routes, want) in [
-            (fqdn, "not an IPv4 address"),
+            (fqdn, "not a unicast IPv4 address"),
+            (any, "not a unicast IPv4 address"),
             (none, "needs a lan_v4 route"),
         ] {
             let err = block(b.workload_spec(Runtime::Docker, "ollama", &routes)).unwrap_err();
