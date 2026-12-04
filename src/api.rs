@@ -10,6 +10,13 @@ use std::time::Duration;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ERROR_EXCERPT: usize = 256;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullError {
+    /// The registry has no such model: the caller asked for something wrong.
+    UnknownModel(String),
+    Failed(String),
+}
+
 pub struct Ollama {
     origin: String,
     api_key: Option<Redacted<String>>,
@@ -127,6 +134,30 @@ impl Ollama {
         }
         plugin_toolkit::serde_json::from_str(&body)
             .map_err(|e| anyhow!("{op}: unexpected response: {e}"))
+    }
+
+    /// Pull `model` and wait for it to finish (`stream: false`).
+    pub async fn pull(&self, model: &str) -> Result<(), PullError> {
+        let op = format!("POST /api/pull {model}");
+        let body = plugin_toolkit::serde_json::json!({"model": model, "stream": false});
+        let resp = self
+            .http
+            .post(format!("{}/api/pull", self.origin))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| PullError::Failed(format!("{op}: {}", self.excerpt(&e.to_string()))))?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let msg = format!("{op}: HTTP {status} {}", self.excerpt(&body));
+        Err(if status == 404 {
+            PullError::UnknownModel(msg)
+        } else {
+            PullError::Failed(msg)
+        })
     }
 
     pub async fn models(&self) -> Result<Vec<Model>> {
