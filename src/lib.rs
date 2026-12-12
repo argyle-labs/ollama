@@ -145,6 +145,7 @@ pub fn workload(gpu: Gpu, instance: &str, routes: &Routes) -> Result<WorkloadSpe
         ],
         mounts: vec![Mount::bind(format!("/opt/{instance}/ollama"), DATA_PATH)],
         ports: vec![publish(routes)?],
+        loopback_publish: false,
     })
 }
 
@@ -307,23 +308,22 @@ mod tests {
         plugin_toolkit::capsink::with_cap_sink(
             Box::new(move |cap: &str, req: &str| {
                 assert_eq!(cap, "http.request");
-                let req: Value = serde_json::from_str(req).unwrap();
-                let method = req["method"].as_str().unwrap_or_default().to_string();
-                let url = req["url"].as_str().unwrap().to_string();
-                let sent = req["body"]
-                    .as_array()
-                    .map(|b| {
-                        b.iter()
-                            .map(|x| x.as_u64().unwrap() as u8)
-                            .collect::<Vec<_>>()
-                    })
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                    .unwrap_or(Value::Null);
+                let req: plugin_toolkit::abi::HttpRequest = serde_json::from_str(req).unwrap();
+                let method = req.method;
+                let url = req.url;
+                let sent = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 log.lock()
                     .unwrap()
                     .push((method.clone(), url.clone(), sent));
                 let (status, body) = route(&method, &url);
-                Ok(json!({"status": status, "headers": [], "body": body.into_bytes()}).to_string())
+                Ok(
+                    plugin_toolkit::serde_json::to_string(&plugin_toolkit::abi::HttpResponse {
+                        status,
+                        headers: vec![],
+                        body: body.into_bytes(),
+                    })
+                    .unwrap(),
+                )
             }),
             || out = Some(body()),
         );

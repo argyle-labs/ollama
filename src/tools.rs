@@ -93,17 +93,20 @@ fn checked(base_url: &str) -> Result<String> {
 
 #[orca_struct(args)]
 pub struct CreateArgs {
-    /// Instance name.
+    #[orca(description = "Instance name.")]
     #[arg(long)]
     pub name: String,
-    /// Instance origin, `https://<fqdn>[:port]`. The OpenAI-compatible API is `<origin>/v1`.
+    #[orca(
+        description = "Instance origin, `https://<fqdn>[:port]`. The OpenAI-compatible API is `<origin>/v1`."
+    )]
     #[arg(long)]
     pub base_url: String,
-    /// Bearer token the instance's proxy requires, if any.
+    #[orca(description = "Bearer token the instance's proxy requires, if any.")]
     #[arg(long)]
     pub api_key: Option<String>,
-    /// Reachable path(s), tried in order. Repeatable: `--route kind=url`
-    /// or a JSON object. e.g. `--route lan=http://10.0.0.5:8989`.
+    #[orca(
+        description = "Reachable path(s), tried in order. Repeatable: `--route kind=url` or a JSON object. e.g. `--route lan=http://10.0.0.5:8989`."
+    )]
     #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
     #[serde(default)]
     pub routes: Vec<Route>,
@@ -114,8 +117,12 @@ pub struct EndpointOutput {
     pub endpoint: EndpointEntry,
 }
 
-/// Register an Ollama instance.
-#[orca_tool(domain = "ollama", verb = "create")]
+#[orca_tool(
+    id = "01a267d5-3186-7bd4-b9ba-34a2ac2b6c35",
+    domain = "ollama",
+    verb = "create",
+    description = "Register an Ollama instance."
+)]
 async fn ollama_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<EndpointOutput> {
     plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
     let row = EndpointRow {
@@ -140,17 +147,18 @@ async fn ollama_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<EndpointOutpu
 
 #[orca_struct(args)]
 pub struct UpdateArgs {
-    /// Instance name.
+    #[orca(description = "Instance name.")]
     #[arg(long)]
     pub name: String,
-    /// New origin, `https://<fqdn>[:port]`.
+    #[orca(description = "New origin, `https://<fqdn>[:port]`.")]
     #[arg(long)]
     pub base_url: Option<String>,
-    /// New bearer token.
+    #[orca(description = "New bearer token.")]
     #[arg(long)]
     pub api_key: Option<String>,
-    /// Replace the reachable-path set. Repeatable: `--route kind=url`
-    /// or a JSON object. Omit to leave routes unchanged.
+    #[orca(
+        description = "Replace the reachable-path set. Repeatable: `--route kind=url` or a JSON object. Omit to leave routes unchanged."
+    )]
     #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
     #[serde(default)]
     pub routes: Vec<Route>,
@@ -164,8 +172,12 @@ pub struct UpdateOutput {
     pub applied: Vec<String>,
 }
 
-/// Change a registered Ollama instance.
-#[orca_tool(domain = "ollama", verb = "update")]
+#[orca_tool(
+    id = "01a267d5-3186-77c0-b675-7f9b63a8a95b",
+    domain = "ollama",
+    verb = "update",
+    description = "Change a registered Ollama instance."
+)]
 async fn ollama_update(args: UpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput> {
     plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
     let mut row = endpoint_db::get(&args.name)?
@@ -264,7 +276,7 @@ pub async fn published_providers() -> Result<Vec<ProviderModels>> {
 
 #[orca_struct(args)]
 pub struct ModelsArgs {
-    /// Instance name. Omit to query every enabled instance.
+    #[orca(description = "Instance name. Omit to query every enabled instance.")]
     #[arg(long)]
     pub name: Option<String>,
 }
@@ -274,8 +286,13 @@ pub struct ModelsOutput {
     pub instances: Vec<InstanceModels>,
 }
 
-/// Models pulled on one instance, or on every enabled instance.
-#[orca_tool(domain = "ollama", verb = "models.list", role = "read")]
+#[orca_tool(
+    id = "01a267d5-3186-779a-955e-42a1d17e6403",
+    domain = "ollama",
+    verb = "models.list",
+    role = "read",
+    description = "Models pulled on one instance, or on every enabled instance."
+)]
 async fn ollama_models_list(args: ModelsArgs, _ctx: &ToolCtx) -> Result<ModelsOutput> {
     match &args.name {
         Some(name) => {
@@ -324,13 +341,18 @@ pub async fn status(inst: &Instance) -> Result<Status> {
 
 #[orca_struct(args)]
 pub struct StatusArgs {
-    /// Instance name.
+    #[orca(description = "Instance name.")]
     #[arg(long)]
     pub name: String,
 }
 
-/// Ollama version and currently loaded models on one instance.
-#[orca_tool(domain = "ollama", verb = "status", role = "read")]
+#[orca_tool(
+    id = "01a267d5-3186-7b1d-a2b9-973f1a1303fa",
+    domain = "ollama",
+    verb = "status",
+    role = "read",
+    description = "Ollama version and currently loaded models on one instance."
+)]
 async fn ollama_status(args: StatusArgs, _ctx: &ToolCtx) -> Result<Status> {
     status(&instance(endpoint_db::require(&args.name)?)?).await
 }
@@ -358,7 +380,14 @@ mod tests {
                     .unwrap()
                     .push((url.clone(), req["headers"].to_string()));
                 let (status, body) = route(&url).unwrap_or((404, "Not Found".into()));
-                Ok(json!({"status": status, "headers": [], "body": body.into_bytes()}).to_string())
+                Ok(
+                    plugin_toolkit::serde_json::to_string(&plugin_toolkit::abi::HttpResponse {
+                        status,
+                        headers: vec![],
+                        body: body.into_bytes(),
+                    })
+                    .unwrap(),
+                )
             }),
             body,
         );
@@ -535,10 +564,14 @@ mod tests {
                 let req: Value = serde_json::from_str(req).unwrap();
                 log.lock().unwrap().push(req["timeout_ms"].as_u64());
                 if req["url"] == "https://good.example.com/api/tags" {
-                    return Ok(
-                        json!({"status": 200, "headers": [], "body": tags().into_bytes()})
-                            .to_string(),
-                    );
+                    return Ok(plugin_toolkit::serde_json::to_string(
+                        &plugin_toolkit::abi::HttpResponse {
+                            status: 200,
+                            headers: vec![],
+                            body: tags().into_bytes(),
+                        },
+                    )
+                    .unwrap());
                 }
                 Err("\u{1e}http_timeout\u{1e}request timed out after 5000ms".into())
             }),
@@ -684,9 +717,14 @@ mod tests {
                     Some(b) => (200, b.clone()),
                     None => (404, "Not Found".to_string()),
                 };
-                return Ok(
-                    json!({"status": status, "headers": [], "body": body.into_bytes()}).to_string(),
-                );
+                return Ok(plugin_toolkit::serde_json::to_string(
+                    &plugin_toolkit::abi::HttpResponse {
+                        status,
+                        headers: vec![],
+                        body: body.into_bytes(),
+                    },
+                )
+                .unwrap());
             }
             other => return Err(format!("unexpected capability {other}")),
         };
