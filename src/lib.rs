@@ -146,6 +146,7 @@ pub fn workload(gpu: Gpu, instance: &str, routes: &Routes) -> Result<WorkloadSpe
         mounts: vec![Mount::bind(format!("/opt/{instance}/ollama"), DATA_PATH)],
         ports: vec![publish(routes)?],
         loopback_publish: false,
+        ..Default::default()
     })
 }
 
