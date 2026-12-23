@@ -740,20 +740,8 @@ mod tests {
     }
 
     fn ctx() -> ToolCtx {
-        use plugin_toolkit::contract::config::{Config, Model};
-        ToolCtx::new(Arc::new(Config {
-            anthropic_api_key: None,
-            lmstudio_url: String::new(),
-            ollama_url: String::new(),
-            default_model: Model::LMStudio {
-                id: String::new(),
-                url: String::new(),
-            },
-            app_dir: std::env::temp_dir(),
-            memory_root: std::env::temp_dir(),
-            db_path: std::env::temp_dir().join("orca-ollama-test.db"),
-            ports: Default::default(),
-        }))
+        use plugin_toolkit::contract::config::Config;
+        ToolCtx::new(Arc::new(Config::under(&std::env::temp_dir())))
     }
 
     fn routes(specs: &[&str]) -> Vec<Route> {
@@ -898,14 +886,18 @@ mod tests {
         let (listed, providers) = with_store(&store, || {
             let listed = block(ollama_models_list(
                 ModelsArgs { name: None },
-                &plugin_toolkit::tool_manifest::minimal_ctx(),
+                &plugin_toolkit::tool_manifest::minimal_ctx(
+                    plugin_toolkit::contract::config::OrcaEnv::default(),
+                ),
             ));
             let providers = block(published_providers());
             let single = block(ollama_models_list(
                 ModelsArgs {
                     name: Some("bragi".into()),
                 },
-                &plugin_toolkit::tool_manifest::minimal_ctx(),
+                &plugin_toolkit::tool_manifest::minimal_ctx(
+                    plugin_toolkit::contract::config::OrcaEnv::default(),
+                ),
             ));
             assert!(format!("{:#}", single.err().unwrap()).contains("vault sealed"));
             (listed.unwrap().instances, providers.unwrap())
