@@ -18,5 +18,5 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
                     .map_err(plugin_toolkit::anyhow::Error::msg)?,
             ),
         )
-        .serve(&plugin_toolkit::tool_registry::INVENTORY_DISPATCHER)
+        .serve()
 }
