@@ -25,7 +25,7 @@ pub struct Ollama {
 
 #[orca_struct]
 #[derive(Debug, Clone, PartialEq)]
-pub struct Model {
+pub struct OllamaModel {
     pub id: String,
     pub size: u64,
     pub modified: String,
@@ -45,7 +45,7 @@ pub struct LoadedModel {
 
 #[derive(Deserialize)]
 #[serde(crate = "plugin_toolkit::serde")]
-struct Tags {
+struct OllamaTags {
     #[serde(default)]
     models: Vec<TagModel>,
 }
@@ -160,12 +160,12 @@ impl Ollama {
         })
     }
 
-    pub async fn models(&self) -> Result<Vec<Model>> {
-        let tags: Tags = self.get("/api/tags").await?;
+    pub async fn models(&self) -> Result<Vec<OllamaModel>> {
+        let tags: OllamaTags = self.get("/api/tags").await?;
         Ok(tags
             .models
             .into_iter()
-            .map(|m| Model {
+            .map(|m| OllamaModel {
                 id: m.name,
                 size: m.size,
                 modified: m.modified_at,
