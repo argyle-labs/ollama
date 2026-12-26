@@ -90,12 +90,12 @@ impl std::fmt::Display for ModelName {
 /// ollama backend. Holds the provider name and host GPU vendor; per-instance
 /// endpoint comes from the `Routes` the generic `service.*` tools hand each op.
 #[derive(Debug, Clone)]
-pub struct OllamaBackend {
+pub struct OllamaServiceBackend {
     provider: &'static str,
     gpu: Gpu,
 }
 
-impl OllamaBackend {
+impl OllamaServiceBackend {
     pub fn new(provider: &'static str) -> Self {
         Self {
             provider,
@@ -215,7 +215,7 @@ pub async fn health(routes: &Routes) -> Result<ServiceStatus, ServiceError> {
     Ok(status)
 }
 
-impl ServiceBackend for OllamaBackend {
+impl ServiceBackend for OllamaServiceBackend {
     fn provider(&self) -> &str {
         self.provider
     }
@@ -345,14 +345,14 @@ mod tests {
 
     #[test]
     fn declares_provider() {
-        let b = OllamaBackend::new("ollama");
+        let b = OllamaServiceBackend::new("ollama");
         assert_eq!(b.provider(), "ollama");
     }
 
     #[test]
     fn data_lives_in_root_ollama() {
         assert_eq!(
-            OllamaBackend::new("ollama").data_paths(),
+            OllamaServiceBackend::new("ollama").data_paths(),
             vec!["/root/.ollama"]
         );
     }
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn docker_spec_is_the_ollama_workload() {
-        let b = OllamaBackend::new("ollama").with_gpu(Gpu::Amd);
+        let b = OllamaServiceBackend::new("ollama").with_gpu(Gpu::Amd);
         let spec = block(b.workload_spec(Runtime::Docker, "llm", &routes())).unwrap();
         assert_eq!(spec.name, "llm");
         assert_eq!(spec.image.as_deref(), Some("ollama/ollama:rocm"));
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn podman_defaults_port_and_plain_image() {
-        let b = OllamaBackend::new("ollama");
+        let b = OllamaServiceBackend::new("ollama");
         let routes: Routes = vec![Route::new("lan_v4", "http", "10.0.0.7", None)].into();
         let spec = block(b.workload_spec(Runtime::Podman, "ollama", &routes)).unwrap();
         assert_eq!(spec.image.as_deref(), Some("ollama/ollama"));
@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn refuses_to_publish_on_all_interfaces() {
-        let b = OllamaBackend::new("ollama");
+        let b = OllamaServiceBackend::new("ollama");
         let fqdn: Routes = vec![Route::new("lan_v4", "http", "ollama.lan", Some(11434))].into();
         let none = Routes::new();
         let any: Routes = vec![Route::new("lan_v4", "http", "0.0.0.0", Some(11434))].into();
@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn lxc_and_vm_are_unsupported() {
-        let b = OllamaBackend::new("ollama");
+        let b = OllamaServiceBackend::new("ollama");
         for rt in [Runtime::Lxc, Runtime::Vm] {
             let err = block(b.workload_spec(rt, "ollama", &routes())).unwrap_err();
             assert!(matches!(err, ServiceError::Unsupported(..)), "{err}");

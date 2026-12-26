@@ -5,7 +5,7 @@
 plugin_toolkit::instrument::bootstrap!();
 #[allow(unused_imports)]
 use ollama::tools as _;
-use ollama::{Gpu, OllamaBackend};
+use ollama::{Gpu, OllamaServiceBackend};
 use plugin_toolkit::plugin::Plugin;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
@@ -13,7 +13,7 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
         .version(env!("CARGO_PKG_VERSION"))
         .tools(["ollama."])
         .service(
-            OllamaBackend::new("ollama").with_gpu(
+            OllamaServiceBackend::new("ollama").with_gpu(
                 Gpu::from_setting(std::env::var("OLLAMA_GPU").ok().as_deref())
                     .map_err(plugin_toolkit::anyhow::Error::msg)?,
             ),

@@ -3,7 +3,7 @@ use plugin_toolkit::prelude::*;
 use plugin_toolkit::secrets::{self, MissingSecret};
 use std::time::Duration;
 
-use crate::api::{openai_base_url, validate_base_url, LoadedModel, Model, Ollama};
+use crate::api::{openai_base_url, validate_base_url, LoadedModel, Ollama, OllamaModel};
 use crate::{endpoint_db, EndpointEntry, EndpointRow};
 
 pub const PROVIDER: &str = "ollama";
@@ -92,7 +92,7 @@ fn checked(base_url: &str) -> Result<String> {
 }
 
 #[orca_struct(args)]
-pub struct CreateArgs {
+pub struct OllamaCreateArgs {
     #[orca(description = "Instance name.")]
     #[arg(long)]
     pub name: String,
@@ -113,7 +113,7 @@ pub struct CreateArgs {
 }
 
 #[orca_struct]
-pub struct EndpointOutput {
+pub struct OllamaEndpointOutput {
     pub endpoint: EndpointEntry,
 }
 
@@ -123,7 +123,7 @@ pub struct EndpointOutput {
     verb = "create",
     description = "Register an Ollama instance."
 )]
-async fn ollama_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<EndpointOutput> {
+async fn ollama_create(args: OllamaCreateArgs, _ctx: &ToolCtx) -> Result<OllamaEndpointOutput> {
     plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
     let row = EndpointRow {
         name: args.name,
@@ -140,13 +140,13 @@ async fn ollama_create(args: CreateArgs, _ctx: &ToolCtx) -> Result<EndpointOutpu
             Err(rb) => anyhow!("{e:#}; rollback of row also failed: {rb:#}"),
         });
     }
-    Ok(EndpointOutput {
+    Ok(OllamaEndpointOutput {
         endpoint: entry(&row)?,
     })
 }
 
 #[orca_struct(args)]
-pub struct UpdateArgs {
+pub struct OllamaUpdateArgs {
     #[orca(description = "Instance name.")]
     #[arg(long)]
     pub name: String,
@@ -178,7 +178,7 @@ pub struct UpdateOutput {
     verb = "update",
     description = "Change a registered Ollama instance."
 )]
-async fn ollama_update(args: UpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput> {
+async fn ollama_update(args: OllamaUpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput> {
     plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
     let mut row = endpoint_db::get(&args.name)?
         .ok_or_else(|| plugin_toolkit::runtime::missing_row_error(PROVIDER, &args.name))?;
@@ -217,7 +217,7 @@ async fn ollama_update(args: UpdateArgs, _ctx: &ToolCtx) -> Result<UpdateOutput>
 pub struct InstanceModels {
     pub instance: String,
     pub base_url: String,
-    pub models: Vec<Model>,
+    pub models: Vec<OllamaModel>,
     pub error: Option<String>,
 }
 
@@ -322,16 +322,16 @@ async fn ollama_models_list(args: ModelsArgs, _ctx: &ToolCtx) -> Result<ModelsOu
 
 #[orca_struct]
 #[derive(Debug, Clone, PartialEq)]
-pub struct Status {
+pub struct OllamaServerStatus {
     pub instance: String,
     pub base_url: String,
     pub version: String,
     pub loaded: Vec<LoadedModel>,
 }
 
-pub async fn status(inst: &Instance) -> Result<Status> {
+pub async fn status(inst: &Instance) -> Result<OllamaServerStatus> {
     let client = inst.client()?;
-    Ok(Status {
+    Ok(OllamaServerStatus {
         instance: inst.name.clone(),
         base_url: openai_base_url(&inst.origin),
         version: client.version().await?,
@@ -340,7 +340,7 @@ pub async fn status(inst: &Instance) -> Result<Status> {
 }
 
 #[orca_struct(args)]
-pub struct StatusArgs {
+pub struct OllamaStatusArgs {
     #[orca(description = "Instance name.")]
     #[arg(long)]
     pub name: String,
@@ -353,7 +353,7 @@ pub struct StatusArgs {
     role = "read",
     description = "Ollama version and currently loaded models on one instance."
 )]
-async fn ollama_status(args: StatusArgs, _ctx: &ToolCtx) -> Result<Status> {
+async fn ollama_status(args: OllamaStatusArgs, _ctx: &ToolCtx) -> Result<OllamaServerStatus> {
     status(&instance(endpoint_db::require(&args.name)?)?).await
 }
 
@@ -450,7 +450,7 @@ mod tests {
         let models = got.unwrap().unwrap();
         assert_eq!(
             models[0],
-            Model {
+            OllamaModel {
                 id: "qwen2.5-coder:7b".into(),
                 size: 4683087332,
                 modified: "2026-11-01T10:00:00Z".into(),
@@ -751,8 +751,8 @@ mod tests {
             .collect()
     }
 
-    fn create(name: &str, specs: &[&str]) -> CreateArgs {
-        CreateArgs {
+    fn create(name: &str, specs: &[&str]) -> OllamaCreateArgs {
+        OllamaCreateArgs {
             name: name.into(),
             base_url: "https://gpu.example.com".into(),
             api_key: None,
@@ -795,7 +795,7 @@ mod tests {
         let out = with_store(&store, || {
             block(ollama_create(create("gpu", &[]), &ctx())).unwrap();
             block(ollama_update(
-                UpdateArgs {
+                OllamaUpdateArgs {
                     name: "gpu".into(),
                     base_url: Some("https://gpu2.example.com".into()),
                     api_key: Some("k".into()),
@@ -819,7 +819,7 @@ mod tests {
         let store = Arc::new(Mutex::new(Store::default()));
         let err = with_store(&store, || {
             block(ollama_update(
-                UpdateArgs {
+                OllamaUpdateArgs {
                     name: "Bad Name".into(),
                     enabled: Some(true),
                     ..Default::default()
@@ -851,7 +851,7 @@ mod tests {
             }),
             || {
                 block(ollama_create(
-                    CreateArgs {
+                    OllamaCreateArgs {
                         name: "gpu".into(),
                         base_url: "https://gpu.example.com".into(),
                         api_key: Some("k".into()),
@@ -913,7 +913,7 @@ mod tests {
         assert_eq!(providers[0].provider, "ollama-willow");
     }
 
-    fn create_err(store: &Arc<Mutex<Store>>, args: CreateArgs) -> String {
+    fn create_err(store: &Arc<Mutex<Store>>, args: OllamaCreateArgs) -> String {
         let err = with_store(store, || block(ollama_create(args, &ctx())))
             .err()
             .expect("create must fail");
@@ -925,7 +925,7 @@ mod tests {
         let store = Arc::new(Mutex::new(Store::default()));
         let msg = create_err(
             &store,
-            CreateArgs {
+            OllamaCreateArgs {
                 base_url: "ftp://gpu.example.com".into(),
                 ..create("gpu", &[])
             },
@@ -939,7 +939,7 @@ mod tests {
         let store = Arc::new(Mutex::new(Store::default()));
         let out = with_store(&store, || {
             block(ollama_create(
-                CreateArgs {
+                OllamaCreateArgs {
                     base_url: "https://GPU.Example.com/".into(),
                     ..create("gpu", &[])
                 },
@@ -972,7 +972,7 @@ mod tests {
         }));
         let msg = create_err(
             &store,
-            CreateArgs {
+            OllamaCreateArgs {
                 api_key: Some("k".into()),
                 ..create("gpu", &[])
             },
@@ -988,7 +988,7 @@ mod tests {
         let out = with_store(&store, || {
             block(ollama_create(create("gpu", &[]), &ctx())).unwrap();
             block(ollama_update(
-                UpdateArgs {
+                OllamaUpdateArgs {
                     name: "gpu".into(),
                     enabled: Some(false),
                     ..Default::default()
@@ -1008,7 +1008,7 @@ mod tests {
         let err = with_store(&store, || {
             block(ollama_create(create("gpu", &[]), &ctx())).unwrap();
             block(ollama_update(
-                UpdateArgs {
+                OllamaUpdateArgs {
                     name: "gpu".into(),
                     base_url: Some("not a url".into()),
                     ..Default::default()
@@ -1027,7 +1027,7 @@ mod tests {
         let err = with_store(&store, || {
             block(ollama_create(create("gpu", &[]), &ctx())).unwrap();
             block(ollama_update(
-                UpdateArgs {
+                OllamaUpdateArgs {
                     name: "gpu".into(),
                     api_key: Some(String::new()),
                     ..Default::default()
