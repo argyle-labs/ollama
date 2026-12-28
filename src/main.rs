@@ -10,7 +10,6 @@ use plugin_toolkit::plugin::Plugin;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
     Plugin::named("ollama")
-        .version(env!("CARGO_PKG_VERSION"))
         .tools(["ollama."])
         .service(
             OllamaServiceBackend::new("ollama").with_gpu(
