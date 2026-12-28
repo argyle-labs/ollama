@@ -24,7 +24,7 @@ pub struct Ollama {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub struct OllamaModel {
     pub id: String,
     pub size: u64,
@@ -35,7 +35,7 @@ pub struct OllamaModel {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub struct LoadedModel {
     pub id: String,
     pub size: u64,
