@@ -859,8 +859,7 @@ mod tests {
                     },
                     &ctx(),
                 ))
-                .err()
-                .expect("create must fail")
+                .expect_err("create must fail")
             },
         );
         let msg = format!("{err:#}");
@@ -914,9 +913,8 @@ mod tests {
     }
 
     fn create_err(store: &Arc<Mutex<Store>>, args: OllamaCreateArgs) -> String {
-        let err = with_store(store, || block(ollama_create(args, &ctx())))
-            .err()
-            .expect("create must fail");
+        let err =
+            with_store(store, || block(ollama_create(args, &ctx()))).expect_err("create must fail");
         format!("{err:#}")
     }
 
@@ -1015,8 +1013,7 @@ mod tests {
                 },
                 &ctx(),
             ))
-            .err()
-            .expect("update must fail")
+            .expect_err("update must fail")
         });
         assert!(format!("{err:#}").contains("invalid base_url"), "{err:#}");
     }
@@ -1034,8 +1031,7 @@ mod tests {
                 },
                 &ctx(),
             ))
-            .err()
-            .expect("update must fail")
+            .expect_err("update must fail")
         });
         assert!(err.to_string().contains("no fields to update"), "{err}");
     }
@@ -1050,8 +1046,7 @@ mod tests {
                 },
                 &ctx(),
             ))
-            .err()
-            .expect("missing instance must fail")
+            .expect_err("missing instance must fail")
         });
         assert!(
             format!("{err:#}").contains("ollama endpoint 'ghost' not registered"),
