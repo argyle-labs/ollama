@@ -213,7 +213,7 @@ async fn ollama_update(args: OllamaUpdateArgs, _ctx: &ToolCtx) -> Result<UpdateO
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub struct InstanceModels {
     pub instance: String,
     pub base_url: String,
@@ -246,7 +246,7 @@ pub async fn models_by_instance(instances: &[Instance]) -> Vec<InstanceModels> {
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub struct ProviderModels {
     pub provider: String,
     pub base_url: String,
@@ -321,7 +321,7 @@ async fn ollama_models_list(args: ModelsArgs, _ctx: &ToolCtx) -> Result<ModelsOu
 }
 
 #[orca_struct]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(PartialEq)]
 pub struct OllamaServerStatus {
     pub instance: String,
     pub base_url: String,
