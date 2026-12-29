@@ -1,7 +1,7 @@
 use plugin_toolkit::api_client::ApiClientBuilder;
-use plugin_toolkit::logging::Redacted;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::reqwest::Client as HttpClient;
+use plugin_toolkit::secrets::Secret;
 use plugin_toolkit::serde::de::DeserializeOwned;
 use plugin_toolkit::serde::Deserialize;
 use std::net::IpAddr;
@@ -19,12 +19,11 @@ pub enum PullError {
 
 pub struct Ollama {
     origin: String,
-    api_key: Option<Redacted<String>>,
+    api_key: Option<Secret<String>>,
     http: HttpClient,
 }
 
-#[orca_struct]
-#[derive(PartialEq)]
+#[orca_struct(partial_eq)]
 pub struct OllamaModel {
     pub id: String,
     pub size: u64,
@@ -34,8 +33,7 @@ pub struct OllamaModel {
     pub quantization: Option<String>,
 }
 
-#[orca_struct]
-#[derive(PartialEq)]
+#[orca_struct(partial_eq)]
 pub struct LoadedModel {
     pub id: String,
     pub size: u64,
@@ -95,19 +93,19 @@ struct PsModel {
 }
 
 impl Ollama {
-    pub fn new(origin: &str, api_key: Option<&str>) -> Result<Self> {
+    pub fn new(origin: &str, api_key: Option<&Secret<String>>) -> Result<Self> {
         Self::with_timeout(origin, api_key, REQUEST_TIMEOUT)
     }
 
-    pub fn with_timeout(origin: &str, api_key: Option<&str>, timeout: Duration) -> Result<Self> {
-        let api_key = api_key
-            .filter(|k| !k.is_empty())
-            .map(|k| Redacted::new(k.to_string()));
+    pub fn with_timeout(
+        origin: &str,
+        api_key: Option<&Secret<String>>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let api_key = api_key.filter(|k| !k.expose_secret().is_empty()).cloned();
         let mut builder = ApiClientBuilder::new().timeout(timeout);
         if let Some(key) = &api_key {
-            builder = builder
-                .bearer(key.expose())
-                .map_err(|_| anyhow!("api_key is not a valid header value"))?;
+            builder = builder.bearer(key);
         }
         Ok(Self {
             origin: origin.trim_end_matches('/').to_string(),
@@ -196,9 +194,10 @@ impl Ollama {
 
     fn excerpt(&self, text: &str) -> String {
         let text = match &self.api_key {
-            Some(key) => text
-                .trim()
-                .replace(key.expose().as_str(), plugin_toolkit::scrub::REDACTED),
+            Some(key) => text.trim().replace(
+                key.expose_secret().as_str(),
+                plugin_toolkit::scrub::REDACTED,
+            ),
             None => text.trim().to_string(),
         };
         let text = plugin_toolkit::logging::scrub(&text);
@@ -346,7 +345,11 @@ mod tests {
 
     #[test]
     fn excerpt_redacts_key() {
-        let c = Ollama::new("https://o.example.com", Some("sekrit-key-123")).unwrap();
+        let c = Ollama::new(
+            "https://o.example.com",
+            Some(&Secret::new("sekrit-key-123".to_string())),
+        )
+        .unwrap();
         let out = c.excerpt("bad token sekrit-key-123");
         assert!(!out.contains("sekrit-key-123"), "{out}");
     }
