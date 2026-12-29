@@ -17,11 +17,11 @@ pub struct Instance {
 
 impl Instance {
     fn client(&self) -> Result<Ollama> {
-        Ollama::new(&self.origin, self.api_key.as_ref())
+        Ollama::new(&self.origin, self.api_key.clone())
     }
 
     fn aggregate_client(&self) -> Result<Ollama> {
-        Ollama::with_timeout(&self.origin, self.api_key.as_ref(), AGGREGATE_TIMEOUT)
+        Ollama::with_timeout(&self.origin, self.api_key.clone(), AGGREGATE_TIMEOUT)
     }
 }
 

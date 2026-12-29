@@ -93,16 +93,16 @@ struct PsModel {
 }
 
 impl Ollama {
-    pub fn new(origin: &str, api_key: Option<&Secret<String>>) -> Result<Self> {
+    pub fn new(origin: &str, api_key: Option<Secret<String>>) -> Result<Self> {
         Self::with_timeout(origin, api_key, REQUEST_TIMEOUT)
     }
 
     pub fn with_timeout(
         origin: &str,
-        api_key: Option<&Secret<String>>,
+        api_key: Option<Secret<String>>,
         timeout: Duration,
     ) -> Result<Self> {
-        let api_key = api_key.filter(|k| !k.expose_secret().is_empty()).cloned();
+        let api_key = api_key.filter(|k| !k.expose_secret().is_empty());
         let mut builder = ApiClientBuilder::new().timeout(timeout);
         if let Some(key) = &api_key {
             builder = builder.bearer(key);
@@ -347,7 +347,7 @@ mod tests {
     fn excerpt_redacts_key() {
         let c = Ollama::new(
             "https://o.example.com",
-            Some(&Secret::new("sekrit-key-123".to_string())),
+            Some(Secret::new("sekrit-key-123".to_string())),
         )
         .unwrap();
         let out = c.excerpt("bad token sekrit-key-123");
