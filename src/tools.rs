@@ -1,6 +1,5 @@
-use plugin_toolkit::logging::Redacted;
 use plugin_toolkit::prelude::*;
-use plugin_toolkit::secrets::{self, MissingSecret};
+use plugin_toolkit::secrets::{self, MissingSecret, Secret};
 use std::time::Duration;
 
 use crate::api::{openai_base_url, validate_base_url, LoadedModel, Ollama, OllamaModel};
@@ -13,29 +12,22 @@ pub const PROVIDER: &str = "ollama";
 pub struct Instance {
     pub name: String,
     pub origin: String,
-    pub api_key: Option<Redacted<String>>,
+    pub api_key: Option<Secret<String>>,
 }
 
 impl Instance {
     fn client(&self) -> Result<Ollama> {
-        Ollama::new(
-            &self.origin,
-            self.api_key.as_ref().map(|k| k.expose().as_str()),
-        )
+        Ollama::new(&self.origin, self.api_key.clone())
     }
 
     fn aggregate_client(&self) -> Result<Ollama> {
-        Ollama::with_timeout(
-            &self.origin,
-            self.api_key.as_ref().map(|k| k.expose().as_str()),
-            AGGREGATE_TIMEOUT,
-        )
+        Ollama::with_timeout(&self.origin, self.api_key.clone(), AGGREGATE_TIMEOUT)
     }
 }
 
-fn api_key(name: &str) -> Result<Option<Redacted<String>>> {
+fn api_key(name: &str) -> Result<Option<Secret<String>>> {
     match secrets::resolve_scoped(PROVIDER, name, "api_key") {
-        Ok(key) => Ok(Some(Redacted::new(key.expose_secret().clone()))),
+        Ok(key) => Ok(Some(key)),
         Err(e) if e.downcast_ref::<MissingSecret>().is_some() => Ok(None),
         Err(e) => Err(e),
     }
@@ -212,8 +204,7 @@ async fn ollama_update(args: OllamaUpdateArgs, _ctx: &ToolCtx) -> Result<UpdateO
     })
 }
 
-#[orca_struct]
-#[derive(PartialEq)]
+#[orca_struct(partial_eq)]
 pub struct InstanceModels {
     pub instance: String,
     pub base_url: String,
@@ -245,8 +236,7 @@ pub async fn models_by_instance(instances: &[Instance]) -> Vec<InstanceModels> {
     out
 }
 
-#[orca_struct]
-#[derive(PartialEq)]
+#[orca_struct(partial_eq)]
 pub struct ProviderModels {
     pub provider: String,
     pub base_url: String,
@@ -320,8 +310,7 @@ async fn ollama_models_list(args: ModelsArgs, _ctx: &ToolCtx) -> Result<ModelsOu
     }
 }
 
-#[orca_struct]
-#[derive(PartialEq)]
+#[orca_struct(partial_eq)]
 pub struct OllamaServerStatus {
     pub instance: String,
     pub base_url: String,
@@ -406,7 +395,7 @@ mod tests {
         Instance {
             name: name.into(),
             origin: origin.into(),
-            api_key: key.map(|k| Redacted::new(k.to_string())),
+            api_key: key.map(|k| Secret::new(k.to_string())),
         }
     }
 
