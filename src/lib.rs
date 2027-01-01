@@ -1,13 +1,8 @@
-//! ollama service backend — Local LLM runner.
-//!
-//! Implements `ServiceBackend` so the generic `service.*` tools
-//! (deploy/backup/restore/configure/status/connect/sync) drive ollama, and
-//! registers many named Ollama instances, each reached by its https origin.
-//! The only orca dep is `plugin-toolkit`. See orca/docs/PLUGIN-PROGRAM.md.
 #![allow(clippy::disallowed_types)]
 
 pub mod api;
-pub mod tools;
+pub mod instance;
+pub mod model;
 
 use plugin_toolkit::clap;
 
@@ -21,6 +16,7 @@ use plugin_toolkit::service::{
 
 use crate::api::{Ollama, PullError};
 
+pub const PROVIDER: &str = "ollama";
 pub const PORT: u16 = 11434;
 pub const DATA_PATH: &str = "/root/.ollama";
 pub const IMAGE: &str = "ollama/ollama";
@@ -28,8 +24,6 @@ pub const ROCM_IMAGE: &str = "ollama/ollama:rocm";
 const KEEP_ALIVE: &str = "5m";
 const PULL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
-/// GPU vendor of the deploy host. The toolkit exposes no host GPU facts, so
-/// this is set by the operator rather than detected.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Gpu {
     #[default]
@@ -39,7 +33,6 @@ pub enum Gpu {
 }
 
 impl Gpu {
-    /// Parse the `OLLAMA_GPU` setting; unset means [`Gpu::None`].
     pub fn from_setting(value: Option<&str>) -> Result<Self, String> {
         match value {
             None => Ok(Gpu::None),
@@ -57,7 +50,6 @@ impl Gpu {
     }
 }
 
-/// `service.configure` payload: models to pull onto the instance.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(crate = "plugin_toolkit::serde", deny_unknown_fields)]
 pub struct OllamaConfig {
@@ -65,7 +57,6 @@ pub struct OllamaConfig {
     pub models: Vec<ModelName>,
 }
 
-/// A non-blank model reference such as `llama3.1:8b`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(crate = "plugin_toolkit::serde", try_from = "String")]
 pub struct ModelName(String);
@@ -87,8 +78,6 @@ impl std::fmt::Display for ModelName {
     }
 }
 
-/// ollama backend. Holds the provider name and host GPU vendor; per-instance
-/// endpoint comes from the `Routes` the generic `service.*` tools hand each op.
 #[derive(Debug, Clone)]
 pub struct OllamaServiceBackend {
     provider: &'static str,
@@ -109,10 +98,6 @@ impl OllamaServiceBackend {
     }
 }
 
-// TODO(orca#1292): pass the GPU devices (/dev/kfd + /dev/dri for amd, the
-// nvidia runtime for nvidia) once WorkloadSpec can carry devices.
-/// `<lan_v4 ip>:<port>:11434`. The API is unauthenticated, so it is bound to
-/// the LAN address only; with no IP `lan_v4` route there is nothing safe to bind.
 fn publish(routes: &Routes) -> Result<String, ServiceError> {
     let lan = routes.find_kind("lan_v4").ok_or_else(|| {
         ServiceError::Other("ollama needs a lan_v4 route to bind its API to".to_string())
@@ -164,8 +149,6 @@ fn client(routes: &Routes, timeout: Option<Duration>) -> Result<Ollama, ServiceE
     made.map_err(|e| ServiceError::Other(e.to_string()))
 }
 
-/// Pulls in order and stops at the first failure, naming what was pulled,
-/// the model that failed and what was never attempted.
 pub async fn apply_config(routes: &Routes, config: &str) -> Result<(), ServiceError> {
     let config: OllamaConfig = plugin_toolkit::serde_json::from_str(config)
         .map_err(|e| ServiceError::Other(format!("invalid ollama config: {e}")))?;
@@ -220,7 +203,6 @@ impl ServiceBackend for OllamaServiceBackend {
         self.provider
     }
 
-    /// Container runtimes only: the workload is an OCI image.
     fn runtimes(&self) -> Vec<Runtime> {
         vec![Runtime::Docker, Runtime::Podman]
     }
@@ -239,8 +221,6 @@ impl ServiceBackend for OllamaServiceBackend {
         PORT
     }
 
-    /// In-workload paths holding config/data. This is ALL ollama declares for
-    /// backup — the generic pluggable backup snapshots these.
     fn data_paths(&self) -> Vec<String> {
         vec![DATA_PATH.to_string()]
     }
@@ -278,15 +258,6 @@ impl ServiceBackend for OllamaServiceBackend {
     ) -> BoxFuture<'a, Result<ServiceStatus, ServiceError>> {
         Box::pin(health(routes))
     }
-}
-
-#[plugin_toolkit::endpoint_resource(plugin = "ollama", skip = "create,update")]
-pub struct OllamaEndpoint {
-    pub name: String,
-    pub base_url: String,
-    #[secret]
-    pub api_key: Option<String>,
-    pub enabled: bool,
 }
 
 #[cfg(test)]

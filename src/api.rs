@@ -3,7 +3,6 @@ use plugin_toolkit::prelude::*;
 use plugin_toolkit::reqwest::Client as HttpClient;
 use plugin_toolkit::secrets::Secret;
 use plugin_toolkit::serde::de::DeserializeOwned;
-use plugin_toolkit::serde::Deserialize;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -12,7 +11,6 @@ pub const ERROR_EXCERPT: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullError {
-    /// The registry has no such model: the caller asked for something wrong.
     UnknownModel(String),
     Failed(String),
 }
@@ -23,7 +21,7 @@ pub struct Ollama {
     http: HttpClient,
 }
 
-#[orca_struct(partial_eq)]
+#[orca::object(eq)]
 pub struct OllamaModel {
     pub id: String,
     pub size: u64,
@@ -33,63 +31,28 @@ pub struct OllamaModel {
     pub quantization: Option<String>,
 }
 
-#[orca_struct(partial_eq)]
-pub struct LoadedModel {
-    pub id: String,
-    pub size: u64,
-    pub size_vram: u64,
-    pub expires_at: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(crate = "plugin_toolkit::serde")]
+#[orca::object(deserialize_only, no_schema, no_clone, rename_all = "snake_case")]
 struct OllamaTags {
-    #[serde(default)]
+    #[orca(default)]
     models: Vec<TagModel>,
 }
 
-#[derive(Deserialize)]
-#[serde(crate = "plugin_toolkit::serde")]
+#[orca::object(deserialize_only, no_schema, no_clone, rename_all = "snake_case")]
 struct TagModel {
     name: String,
-    #[serde(default)]
+    #[orca(default)]
     size: u64,
-    #[serde(default)]
+    #[orca(default)]
     modified_at: String,
-    #[serde(default)]
+    #[orca(default)]
     details: Details,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(crate = "plugin_toolkit::serde")]
+#[orca::object(deserialize_only, no_schema, no_clone, default, rename_all = "snake_case")]
 struct Details {
     family: Option<String>,
     parameter_size: Option<String>,
     quantization_level: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(crate = "plugin_toolkit::serde")]
-struct Version {
-    version: String,
-}
-
-#[derive(Deserialize)]
-#[serde(crate = "plugin_toolkit::serde")]
-struct Ps {
-    #[serde(default)]
-    models: Vec<PsModel>,
-}
-
-#[derive(Deserialize)]
-#[serde(crate = "plugin_toolkit::serde")]
-struct PsModel {
-    name: String,
-    #[serde(default)]
-    size: u64,
-    #[serde(default)]
-    size_vram: u64,
-    expires_at: Option<String>,
 }
 
 impl Ollama {
@@ -114,11 +77,12 @@ impl Ollama {
         })
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let op = format!("GET {path}");
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.origin))
+    async fn read<T: DeserializeOwned>(
+        &self,
+        op: &str,
+        req: plugin_toolkit::reqwest::RequestBuilder,
+    ) -> Result<T> {
+        let resp = req
             .send()
             .await
             .map_err(|e| anyhow!("{op}: {}", self.excerpt(&e.to_string())))?;
@@ -134,7 +98,6 @@ impl Ollama {
             .map_err(|e| anyhow!("{op}: unexpected response: {e}"))
     }
 
-    /// Pull `model` and wait for it to finish (`stream: false`).
     pub async fn pull(&self, model: &str) -> Result<(), PullError> {
         let op = format!("POST /api/pull {model}");
         let body = plugin_toolkit::serde_json::json!({"model": model, "stream": false});
@@ -159,7 +122,8 @@ impl Ollama {
     }
 
     pub async fn models(&self) -> Result<Vec<OllamaModel>> {
-        let tags: OllamaTags = self.get("/api/tags").await?;
+        let req = self.http.get(format!("{}/api/tags", self.origin));
+        let tags: OllamaTags = self.read("GET /api/tags", req).await?;
         Ok(tags
             .models
             .into_iter()
@@ -174,22 +138,15 @@ impl Ollama {
             .collect())
     }
 
-    pub async fn version(&self) -> Result<String> {
-        Ok(self.get::<Version>("/api/version").await?.version)
-    }
-
-    pub async fn loaded(&self) -> Result<Vec<LoadedModel>> {
-        let ps: Ps = self.get("/api/ps").await?;
-        Ok(ps
-            .models
-            .into_iter()
-            .map(|m| LoadedModel {
-                id: m.name,
-                size: m.size,
-                size_vram: m.size_vram,
-                expires_at: m.expires_at,
-            })
-            .collect())
+    pub async fn chat_completion<T: DeserializeOwned>(
+        &self,
+        body: &plugin_toolkit::serde_json::Value,
+    ) -> Result<T> {
+        let req = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.origin))
+            .json(body);
+        self.read("POST /v1/chat/completions", req).await
     }
 
     fn excerpt(&self, text: &str) -> String {
@@ -208,15 +165,6 @@ impl Ollama {
     }
 }
 
-/// The OpenAI-compatible root for an instance origin.
-pub fn openai_base_url(origin: &str) -> String {
-    format!("{}/v1", origin.trim_end_matches('/'))
-}
-
-/// Accept only `https://<fqdn>[:port][/]` and return the normalized origin:
-/// lowercase scheme and host, no trailing slash, no trailing root dot. IPs, bare hostnames, `localhost`, userinfo and any path are
-/// rejected: instances are reached by their TLS name through Caddy. Hosts must
-/// be ASCII; IDNs are supplied as punycode.
 pub fn validate_base_url(url: &str) -> Result<String, String> {
     let rest = url
         .split_once("://")
@@ -266,7 +214,6 @@ pub fn validate_base_url(url: &str) -> Result<String, String> {
     if labels.len() < 2 || !labels.iter().all(valid_label) {
         return Err(format!("`{url}` host is not an FQDN"));
     }
-    // An all-numeric last label is a dotted IP form `IpAddr` missed (e.g. `10.1`).
     if labels
         .last()
         .is_some_and(|l| l.chars().all(|c| c.is_ascii_digit()))
@@ -333,14 +280,6 @@ mod tests {
         ] {
             assert!(validate_base_url(bad).is_err(), "accepted {bad:?}");
         }
-    }
-
-    #[test]
-    fn openai_url_appends_v1() {
-        assert_eq!(
-            openai_base_url("https://ollama.scottkey.me/"),
-            "https://ollama.scottkey.me/v1"
-        );
     }
 
     #[test]

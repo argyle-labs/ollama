@@ -1,6 +1,6 @@
 [package]
 name = "ollama"
-version = "0.0.0"
+version = "0.0.12"
 license = "LicenseRef-PolyForm-Strict-1.0.0"
 edition = "2021"
 description = "Local LLM runner — orca service-backend"
@@ -17,12 +17,11 @@ crate-type = ["rlib"]
 name = "ollama"
 path = "src/main.rs"
 
-# Registers a ServiceBackend plus the `ollama.*` instance tools over the orca
-# socket and reaches the whole orca system through plugin-toolkit alone.
 [dependencies]
-plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "delegated-http"] }
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "feat/core-complete", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "delegated-http"] }
 
 [dev-dependencies]
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "feat/core-complete", package = "orca-plugin-toolkit", default-features = false, features = ["testing"] }
 tokio    = { version = "1", features = ["rt"] }
 
 [lints.clippy]
